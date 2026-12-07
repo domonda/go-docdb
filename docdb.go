@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/ungerik/go-fs"
-	"github.com/ungerik/go-fs/uuiddir"
+	"unger.software/go-fs"
+	"unger.software/go-fs/uuiddir"
 
 	"github.com/domonda/go-errs"
 	"github.com/domonda/go-types/uu"

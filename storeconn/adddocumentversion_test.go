@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"github.com/ungerik/go-fs"
+	"unger.software/go-fs"
 
 	"github.com/domonda/go-types/uu"
 
@@ -174,7 +174,8 @@ func TestConn_AddDocumentVersion_UploadsTheBytesItHashed(t *testing.T) {
 	var committed *docdb.VersionInfo
 	err := conn.AddDocumentVersion(context.Background(), docID, uu.IDv4(), "add b",
 		docdb.CreateVersionWriteFiles(twoFacedFile{
-			MemFile:    fs.MemFile{FileName: "b.txt", FileData: hashed},
+			FileName:   "b.txt",
+			FileData:   hashed,
 			secondRead: rewrite,
 			reads:      &reads,
 		}),

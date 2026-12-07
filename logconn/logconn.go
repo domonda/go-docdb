@@ -8,7 +8,7 @@ package logconn
 import (
 	"context"
 
-	"github.com/ungerik/go-fs"
+	"unger.software/go-fs"
 
 	"github.com/domonda/go-docdb"
 	"github.com/domonda/go-types/uu"

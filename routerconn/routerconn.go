@@ -46,7 +46,7 @@ import (
 	"context"
 	"slices"
 
-	"github.com/ungerik/go-fs"
+	"unger.software/go-fs"
 
 	"github.com/domonda/go-docdb"
 	"github.com/domonda/go-errs"

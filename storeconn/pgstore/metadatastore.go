@@ -216,8 +216,7 @@ func (store *postgresMetadataStore) CreateDocumentVersion(ctx context.Context, i
 				// read, which is what ErrDocumentChanged says; returning the
 				// raw violation handed the caller a Postgres index name and no
 				// way to tell it apart from a failure it must not retry.
-				var uniqueViolation sqldb.ErrUniqueViolation
-				if errors.As(err, &uniqueViolation) {
+				if _, ok := errors.AsType[sqldb.ErrUniqueViolation](err); ok {
 					return nil, docdb.NewErrDocumentChanged(in.DocID, *in.PreviousVersion)
 				}
 				return nil, err
@@ -254,8 +253,7 @@ func (store *postgresMetadataStore) CreateDocumentVersion(ctx context.Context, i
 			// being named is not conclusive, because a row duplicating an
 			// already-stored version violates both and Postgres names whichever
 			// it checks first — resolveSuccessorIndexViolation asks instead.
-			var uniqueViolation sqldb.ErrUniqueViolation
-			if errors.As(err, &uniqueViolation) {
+			if uniqueViolation, ok := errors.AsType[sqldb.ErrUniqueViolation](err); ok {
 				switch {
 				case in.PreviousVersion == nil:
 					return nil, docdb.NewErrDocumentAlreadyExists(in.DocID)
@@ -922,9 +920,7 @@ func (store *postgresMetadataStore) DeleteDocumentVersion(
 		leftVersions = append(leftVersions, version)
 	}
 
-	for _, hash := range res.HashesToDelete {
-		hashesToDelete = append(hashesToDelete, hash)
-	}
+	hashesToDelete = append(hashesToDelete, res.HashesToDelete...)
 
 	if !metadataStoreVersionsExist(ctx) && res.DeletedPrevVersion != nil {
 		// Relink successors only when a non-genesis version was deleted. Skipping

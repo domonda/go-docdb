@@ -2,24 +2,77 @@ name: Go
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
 
-  build:
+  test:
+    name: Test (Go ${{ matrix.go }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1.27: the minimum Go version, from the go directive of go.mod
+        # stable: the latest Go release, the one most consumers build with
+        go: ['1.27', stable]
     steps:
-    - uses: actions/checkout@v6.1.0
+    - uses: actions/checkout@v7
 
-    - name: Set up Go
-      uses: actions/setup-go@v6.5.0
+    - uses: actions/setup-go@v7
       with:
-        go-version: '1.26.5'
+        go-version: ${{ matrix.go }}
 
     - name: Build
       run: go build -v ./...
 
     - name: Test
       run: ./run_tests.sh
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+
+    - uses: actions/setup-go@v7
+      with:
+        go-version: stable
+        cache-dependency-path: |
+          go.sum
+          tools/go.sum
+
+    - name: gofmt
+      run: |
+        unformatted=$(gofmt -l .)
+        if [ -n "$unformatted" ]; then
+          echo "::error::files not formatted with gofmt:"
+          echo "$unformatted"
+          exit 1
+        fi
+
+    - name: go mod tidy -diff
+      run: |
+        go mod tidy -diff
+        go -C tools mod tidy -diff
+
+    - name: go vet
+      run: go vet ./...
+
+    # The linters are pinned in tools/go.mod, which only holds development
+    # tools and is never tagged or released.
+    - name: staticcheck
+      run: go tool -modfile=tools/go.mod staticcheck ./...
+
+    - name: gosec
+      run: go tool -modfile=tools/go.mod gosec -quiet ./...
+
+    - name: modernize
+      run: go tool -modfile=tools/go.mod modernize -test ./...
+
+    - name: govulncheck
+      run: go tool -modfile=tools/go.mod govulncheck ./...
