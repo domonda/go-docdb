@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"github.com/ungerik/go-fs"
+	"unger.software/go-fs"
 
 	"github.com/domonda/go-docdb"
 	"github.com/domonda/go-docdb/routerconn"

@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"github.com/ungerik/go-fs"
+	"unger.software/go-fs"
 )
 
 func TestCreateVersionResult_Validate(t *testing.T) {

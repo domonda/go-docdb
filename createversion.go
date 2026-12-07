@@ -8,7 +8,7 @@ import (
 
 	"github.com/domonda/go-errs"
 	"github.com/domonda/go-types/uu"
-	"github.com/ungerik/go-fs"
+	"unger.software/go-fs"
 )
 
 // Callbacks

@@ -4,7 +4,7 @@ import (
 	"context"
 
 	"github.com/domonda/go-types/uu"
-	"github.com/ungerik/go-fs"
+	"unger.software/go-fs"
 
 	"github.com/domonda/go-docdb"
 )

@@ -5,6 +5,11 @@ All notable changes to `github.com/domonda/go-docdb` are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.2.0] - 2026-12-07
+
+### Changed
+- **Breaking: go-docdb now uses go-fs under its new module path `unger.software/go-fs` `v1.0.0`** instead of `github.com/ungerik/go-fs` `v1.0.0-rc.8`. The code is the same, only the import path changed, but Go treats `fs.File`, `fs.FileReader` and `fs.MemFile` from the two paths as different types. go-docdb's API takes and returns these types, so a service that upgrades to this release has to change its own go-fs imports, and those of the go-fs backend modules like `s3fs`, `sftpfs` and `ftpfs`, to `unger.software/go-fs` in the same step.
+
 ## [v1.1.7] - 2026-11-16
 
 ### Changed

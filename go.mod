@@ -12,7 +12,7 @@ require (
 	github.com/domonda/go-types v1.0.0-beta.2
 	github.com/domonda/golog v1.3.1
 	github.com/stretchr/testify v1.12.1
-	github.com/ungerik/go-fs v1.0.0-rc.8
+	unger.software/go-fs v1.0.0
 )
 
 require (

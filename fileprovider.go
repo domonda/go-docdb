@@ -5,7 +5,7 @@ import (
 	"path"
 	"slices"
 
-	"github.com/ungerik/go-fs"
+	"unger.software/go-fs"
 )
 
 // FileProvider is an interface for read access to named files

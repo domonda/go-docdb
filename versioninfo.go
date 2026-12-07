@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"slices"
 
-	fs "github.com/ungerik/go-fs"
+	fs "unger.software/go-fs"
 
 	"github.com/domonda/go-types/uu"
 )

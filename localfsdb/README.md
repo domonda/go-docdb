@@ -299,7 +299,7 @@ delete instead of leaving `CompanyDocumentIDs` listing a document that is gone.
 
 ## UUID Directory Structure
 
-The implementation uses `github.com/ungerik/go-fs/uuiddir` for efficient UUID-based directory hierarchies:
+The implementation uses `unger.software/go-fs/uuiddir` for efficient UUID-based directory hierarchies:
 
 - UUIDs are split into path segments to avoid excessive files in a single directory
 - Example: UUID `abcdef12-3456-7890-abcd-ef1234567890` becomes path `ab/cd/ef12/3456/7890/abcd/ef1234567890/`
