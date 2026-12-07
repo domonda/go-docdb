@@ -687,8 +687,8 @@ func (c *conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 		// nothing was uploaded for it. The content this call is answerable for
 		// is writtenFiles, and nothing else may be deleted.
 		metadataRolledBack := true
-		for i := len(createdVersions) - 1; i >= 0; i-- {
-			_, _, delErr := c.metadataStore.DeleteDocumentVersion(cleanupCtx, doc.ID, createdVersions[i])
+		for _, createdVersion := range slices.Backward(createdVersions) {
+			_, _, delErr := c.metadataStore.DeleteDocumentVersion(cleanupCtx, doc.ID, createdVersion)
 			if delErr != nil {
 				metadataRolledBack = false
 				err = errors.Join(err, delErr)
