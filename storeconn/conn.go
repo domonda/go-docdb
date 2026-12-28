@@ -18,6 +18,7 @@ import (
 	"github.com/domonda/go-types/uu"
 
 	"github.com/domonda/go-docdb"
+	"github.com/domonda/go-docdb/storeconn/internal/rollbackctx"
 )
 
 // New returns a new docdb.Conn that uses the provided DocumentStore
@@ -637,6 +638,12 @@ func (c *conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 
 	noopOnNew := func(context.Context, *docdb.VersionInfo) error { return nil }
 
+	// The successor of a deleted first version keeps naming it, so a stored
+	// version can name one that this call inserts. pgstore records that in this
+	// context when it inserts the version, and the rollback below then keeps
+	// that link.
+	metadataCtx := rollbackctx.ContextWithRecord(ctx, metadataVersions)
+
 	// Roll back what this call created if a later step fails, so a partial
 	// restore does not leave a half-written document behind. If the document was
 	// created fresh here, drop it entirely; otherwise remove only the versions
@@ -673,7 +680,7 @@ func (c *conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 		if err == nil {
 			return
 		}
-		cleanupCtx, cancelCleanup := rollbackCtx(ctx)
+		cleanupCtx, cancelCleanup := rollbackCtx(metadataCtx)
 		defer cancelCleanup()
 		if createdDoc {
 			err = errors.Join(err, c.DeleteDocument(cleanupCtx, doc.ID))
@@ -833,7 +840,7 @@ func (c *conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 		if err != nil {
 			return err
 		}
-		_, err = c.metadataStore.CreateDocumentVersion(ctx, CreateDocumentVersionInput{
+		_, err = c.metadataStore.CreateDocumentVersion(metadataCtx, CreateDocumentVersionInput{
 			DocID:           vi.DocID,
 			CompanyID:       vi.CompanyID,
 			UserID:          vi.CommitUserID,

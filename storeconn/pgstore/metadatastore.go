@@ -15,6 +15,7 @@ import (
 	"github.com/domonda/go-docdb"
 	"github.com/domonda/go-docdb/internal/ctxflag"
 	"github.com/domonda/go-docdb/storeconn"
+	"github.com/domonda/go-docdb/storeconn/internal/rollbackctx"
 )
 
 type metadataStoreVersionsExistCtxKey struct{}
@@ -196,12 +197,18 @@ func (store *postgresMetadataStore) CreateDocumentVersion(ctx context.Context, i
 		//
 		// A named successor that is not stored, or no longer chains off
 		// in.PreviousVersion, matches no row and relinks nothing.
+		relinked := false
 		if in.RelinkSuccessor != nil && in.PreviousVersion != nil {
-			err := db.Exec(ctx,
+			var err error
+			relinked, err = db.QueryRowAs[bool](ctx,
 				/* sql */ `
-					update docdb.document_version
-					set prev_version = $3
-					where document_id = $1 and prev_version = $2 and version = $4
+					with relinked as (
+						update docdb.document_version
+						set prev_version = $3
+						where document_id = $1 and prev_version = $2 and version = $4
+						returning 1
+					)
+					select exists(select from relinked)
 				`,
 				in.DocID,            // $1
 				*in.PreviousVersion, // $2
@@ -278,6 +285,29 @@ func (store *postgresMetadataStore) CreateDocumentVersion(ctx context.Context, i
 		err = db.InsertRowStructs(ctx, versionFiles)
 		if err != nil {
 			return nil, err
+		}
+
+		// A successor that was not relinked above named the version already
+		// before it was inserted, and has to keep naming it if the restore is
+		// rolled back. Asked after the insert, because until then another
+		// writer can still change that link.
+		if !relinked && in.PreviousVersion != nil && rollbackctx.NeedsRecord(ctx) {
+			hadSuccessor, err := db.QueryRowAs[bool](ctx,
+				/* sql */ `
+					select exists(
+						select from docdb.document_version
+						where document_id = $1 and prev_version = $2
+					)
+				`,
+				in.DocID,      // $1
+				in.NewVersion, // $2
+			)
+			if err != nil {
+				return nil, err
+			}
+			if hadSuccessor {
+				rollbackctx.SetHadSuccessor(ctx, in.NewVersion)
+			}
 		}
 		return info, nil
 	})
@@ -927,16 +957,19 @@ func (store *postgresMetadataStore) DeleteDocumentVersion(
 		// relink for a genesis delete leaves successors pointing at the removed
 		// version so merge-restore (RestoreDocument with recreate=false) can
 		// re-insert the earliest version without hitting the one-genesis-per-document
-		// unique index.
+		// unique index. The rollback of such a merge-restore must not relink them
+		// either (see rollbackctx).
 		err = db.Exec(ctx,
 			/* sql */ `
 				update docdb.document_version
 				set prev_version = $3
 				where document_id = $1 and prev_version = $2
+					and version != all(coalesce($4::timestamp(3)[], '{}'))
 			`,
-			docID,                  // $1
-			version,                // $2
-			res.DeletedPrevVersion, // $3
+			docID,                                    // $1
+			version,                                  // $2
+			res.DeletedPrevVersion,                   // $3
+			rollbackctx.KeptSuccessors(ctx, version), // $4
 		)
 		if err != nil {
 			return nil, nil, err

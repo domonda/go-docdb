@@ -136,5 +136,9 @@ type MetadataStore interface {
 
 	// DeleteDocumentVersion deletes metadata for a specific version of a document
 	// and returns the remaining versions and content hashes that should be deleted.
+	//
+	// The successor of the deleted version is relinked to the deleted version's
+	// own predecessor. Deleting a version without a predecessor relinks nothing,
+	// so its successor keeps naming it.
 	DeleteDocumentVersion(ctx context.Context, docID uu.ID, version docdb.VersionTime) (leftVersions []docdb.VersionTime, hashesToDelete []string, err error)
 }

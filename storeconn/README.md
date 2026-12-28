@@ -284,13 +284,21 @@ added/modified/removed, and passes the version's authoritative full file set as
 otherwise it removes the versions created during the call (newest first) and the
 file content this call uploaded, and nothing else.
 
-Three rules make that "nothing else" true:
+Four rules make that "nothing else" true:
 
 - **The versions go through `metadataStore.DeleteDocumentVersion`, not
   `conn.DeleteDocumentVersion`.** The composite one also deletes the hashes the
   removed version alone references, and a version this call created can reference
   content it never wrote — files the `DocumentStore` already held, which is
   exactly why nothing was uploaded for it.
+- **A version stored before the call keeps the predecessor it named.**
+  `metadataStore.DeleteDocumentVersion` relinks the successor of the version it
+  removes, which undoes a relink the restore made. But the successor of a deleted
+  first version keeps naming it, so a stored version can have named a restored
+  one before the restore inserted it. `pgstore` records that in the transaction
+  that inserts the version, and the rollback's delete then does not relink it
+  (`internal/rollbackctx`). Another `MetadataStore` implementation does not see
+  the record and always relinks.
 - **The content is deleted by name *and* hash**, through
   `DocumentHashFilesExist`'s mirror `DeleteDocumentHashFiles`. A hash does not
   identify one object: a document holding the same bytes under two names holds

@@ -2,7 +2,9 @@ package integrationtests
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/require"
@@ -611,20 +613,122 @@ func TestDeleteDocumentVersion_ChainsAgreeAcrossImplementations(t *testing.T) {
 // would leave two versions naming the same predecessor, or two versions without
 // one. storeconn refuses them through unique indexes, localfsdb has none and
 // checks the stored predecessors itself.
+//
+// storeconn finds some of these conflicts only after it has inserted versions,
+// so its rollback has to put every predecessor link back as well. The links are
+// compared separately because a HashedDocument carries no predecessors.
 func TestRestoreDocument_ConflictsAgreeAcrossImplementations(t *testing.T) {
-	var (
-		companyID = uu.IDv7()
-		docID     = uu.IDv7()
-		v0        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.000")
-		v1        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.001")
-		v2        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.002")
-	)
+	docID, versions, docWith := newRestoreTestBackup(t)
+	v0, v1, v2, v3, v4, v5 := versions[0], versions[1], versions[2], versions[3], versions[4], versions[5]
 
+	for _, tc := range []struct {
+		name string
+		// The destination is built by restoring dest, deleting the version
+		// deleted if it is set, and then merging merged if it is set.
+		dest    *docdb.HashedDocument
+		deleted *docdb.VersionTime
+		merged  *docdb.HashedDocument
+		// wantLinks are the predecessors before and after the refused merge.
+		wantLinks map[docdb.VersionTime]*docdb.VersionTime
+		backup    *docdb.HashedDocument
+		wantErr   error
+	}{
+		{
+			name:      "second successor",
+			dest:      docWith(v0, v2),
+			wantLinks: map[docdb.VersionTime]*docdb.VersionTime{v0: nil, v2: &v0},
+			backup:    docWith(v0, v1),
+			wantErr:   docdb.NewErrDocumentChanged(docID, v0),
+		},
+		{
+			name:      "second first version",
+			dest:      docWith(v1),
+			wantLinks: map[docdb.VersionTime]*docdb.VersionTime{v1: nil},
+			backup:    docWith(v0),
+			wantErr:   docdb.NewErrDocumentAlreadyExists(docID),
+		},
+		{
+			name:      "first version before a shared one",
+			dest:      docWith(v1),
+			wantLinks: map[docdb.VersionTime]*docdb.VersionTime{v1: nil},
+			backup:    docWith(v0, v1),
+			wantErr:   docdb.NewErrDocumentAlreadyExists(docID),
+		},
+		{
+			// v4 named v1 before the merge inserted v1.
+			name:      "successor of a deleted first version",
+			dest:      docWith(v1, v4),
+			deleted:   &v1,
+			merged:    docWith(v0),
+			wantLinks: map[docdb.VersionTime]*docdb.VersionTime{v0: nil, v4: &v1},
+			backup:    docWith(v0, v1, v5),
+			wantErr:   docdb.NewErrDocumentChanged(docID, v1),
+		},
+		{
+			// The merge itself hands v3 from v0 to v1 and then to v2.
+			name:      "relinked over adjacent missing versions",
+			dest:      docWith(v0, v3, v5),
+			wantLinks: map[docdb.VersionTime]*docdb.VersionTime{v0: nil, v3: &v0, v5: &v3},
+			backup:    docWith(v0, v1, v2, v3, v4),
+			wantErr:   docdb.NewErrDocumentChanged(docID, v3),
+		},
+		{
+			// v3 named v1 before the merge, which only hands it from v1 to v2.
+			name:      "successor of a deleted first version relinked",
+			dest:      docWith(v1, v3, v5),
+			deleted:   &v1,
+			merged:    docWith(v0),
+			wantLinks: map[docdb.VersionTime]*docdb.VersionTime{v0: nil, v3: &v1, v5: &v3},
+			backup:    docWith(v0, v1, v2, v3, v4),
+			wantErr:   docdb.NewErrDocumentChanged(docID, v3),
+		},
+	} {
+		for _, backend := range syncBackends() {
+			t.Run(tc.name+"/"+backend.name, func(t *testing.T) {
+				ctx := syncTestContext(t, backend)
+				conn := backend.newConn(t)
+				require.NoError(t, conn.RestoreDocument(ctx, tc.dest, false))
+				if tc.deleted != nil {
+					_, err := conn.DeleteDocumentVersion(ctx, docID, *tc.deleted)
+					require.NoError(t, err)
+				}
+				if tc.merged != nil {
+					require.NoError(t, conn.RestoreDocument(ctx, tc.merged, false))
+				}
+				before, err := docdb.ReadHashedDocument(ctx, conn, docID)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantLinks, predecessorsOf(t, ctx, conn, docID))
+
+				require.ErrorIs(t, conn.RestoreDocument(ctx, tc.backup, false), tc.wantErr)
+
+				after, err := docdb.ReadHashedDocument(ctx, conn, docID)
+				require.NoError(t, err)
+				require.Equal(t, before, after)
+				require.Equal(t, tc.wantLinks, predecessorsOf(t, ctx, conn, docID))
+			})
+		}
+	}
+}
+
+// newRestoreTestBackup returns the versions of a document with six versions and
+// a function returning a backup of it that holds only the passed versions. Every
+// version has one file that no other version has, so restoring a missing version
+// always writes a file.
+func newRestoreTestBackup(t *testing.T) (docID uu.ID, versions []docdb.VersionTime, docWith func(...docdb.VersionTime) *docdb.HashedDocument) {
+	t.Helper()
+	docID = uu.IDv7()
 	source := localfsdb.NewTestConn(t)
-	createSyncTestDocVersions(t, t.Context(), source, companyID, docID, uu.IDv7(), "a.txt", "b.txt", "c.txt")
+	versions = createSyncTestDocVersions(t, t.Context(), source, uu.IDv7(), docID, uu.IDv7(),
+		"a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt")
 	full, err := docdb.ReadHashedDocument(t.Context(), source, docID)
 	require.NoError(t, err)
-	docWith := func(versions ...docdb.VersionTime) *docdb.HashedDocument {
+	for version, hashedVersion := range full.Versions {
+		content := []byte("only in " + version.String())
+		hash := docdb.ContentHash(content)
+		hashedVersion.FileHashes["own.txt"] = hash
+		full.HashedFiles[hash] = content
+	}
+	return docID, versions, func(versions ...docdb.VersionTime) *docdb.HashedDocument {
 		doc := *full
 		doc.Versions = make(map[docdb.VersionTime]*docdb.HashedVersion, len(versions))
 		for _, version := range versions {
@@ -632,32 +736,264 @@ func TestRestoreDocument_ConflictsAgreeAcrossImplementations(t *testing.T) {
 		}
 		return &doc
 	}
+}
 
-	for _, tc := range []struct {
-		name         string
-		backup, dest *docdb.HashedDocument
-		wantErr      error
-	}{
-		{"second successor", docWith(v0, v1), docWith(v0, v2), docdb.NewErrDocumentChanged(docID, v0)},
-		{"second first version", docWith(v0), docWith(v1), docdb.NewErrDocumentAlreadyExists(docID)},
-		{"first version before a shared one", docWith(v0, v1), docWith(v1), docdb.NewErrDocumentAlreadyExists(docID)},
-	} {
-		for _, backend := range syncBackends() {
-			t.Run(tc.name+"/"+backend.name, func(t *testing.T) {
-				ctx := syncTestContext(t, backend)
-				conn := backend.newConn(t)
-				require.NoError(t, conn.RestoreDocument(ctx, tc.dest, false))
-				before, err := docdb.ReadHashedDocument(ctx, conn, docID)
-				require.NoError(t, err)
-
-				require.ErrorIs(t, conn.RestoreDocument(ctx, tc.backup, false), tc.wantErr)
-
-				after, err := docdb.ReadHashedDocument(ctx, conn, docID)
-				require.NoError(t, err)
-				require.Equal(t, before, after)
-			})
-		}
+// predecessorsOf returns the predecessor that every version of a document names.
+func predecessorsOf(t *testing.T, ctx context.Context, conn docdb.Conn, docID uu.ID) map[docdb.VersionTime]*docdb.VersionTime {
+	t.Helper()
+	versions, err := conn.DocumentVersions(ctx, docID)
+	require.NoError(t, err)
+	predecessors := make(map[docdb.VersionTime]*docdb.VersionTime, len(versions))
+	for _, version := range versions {
+		info, err := conn.DocumentVersionInfo(ctx, docID, version)
+		require.NoError(t, err)
+		predecessors[version] = info.PrevVersion
 	}
+	return predecessors
+}
+
+// appendTestVersion appends version to a document, adding one file.
+func appendTestVersion(t *testing.T, ctx context.Context, conn docdb.Conn, docID uu.ID, version docdb.VersionTime) {
+	t.Helper()
+	require.NoError(t, conn.AddDocumentVersion(ctx, docID, uu.IDv7(), "appended",
+		func(context.Context, uu.ID, docdb.VersionTime, docdb.FileProvider) (*docdb.CreateVersionResult, error) {
+			return &docdb.CreateVersionResult{
+				Version:    version,
+				WriteFiles: []fs.FileReader{fs.NewMemFile("appended.txt", []byte("appended"))},
+			}, nil
+		},
+		func(context.Context, *docdb.VersionInfo) error { return nil },
+	))
+}
+
+// failingWriteStore fails the file write of one version after calling
+// beforeFailing, if set.
+type failingWriteStore struct {
+	storeconn.DocumentStore
+
+	failVersion   docdb.VersionTime
+	beforeFailing func()
+}
+
+// interceptingMetadataStore calls afterListing once after a merge has listed the
+// stored versions, and beforeInsert once before it inserts one.
+type interceptingMetadataStore struct {
+	storeconn.MetadataStore
+
+	afterListing, beforeInsert func()
+}
+
+func (s *interceptingMetadataStore) DocumentCompanyID(ctx context.Context, docID uu.ID) (uu.ID, error) {
+	if s.afterListing != nil {
+		s.afterListing()
+		s.afterListing = nil
+	}
+	return s.MetadataStore.DocumentCompanyID(ctx, docID)
+}
+
+func (s *interceptingMetadataStore) CreateDocumentVersion(ctx context.Context, in storeconn.CreateDocumentVersionInput) (*docdb.VersionInfo, error) {
+	if s.beforeInsert != nil {
+		s.beforeInsert()
+		s.beforeInsert = nil
+	}
+	return s.MetadataStore.CreateDocumentVersion(ctx, in)
+}
+
+var errFailingWrite = errors.New("file write failed")
+
+func (s *failingWriteStore) CreateDocumentVersion(ctx context.Context, docID uu.ID, version docdb.VersionTime, files []fs.FileReader) ([]*docdb.FileInfo, error) {
+	if version.Equal(s.failVersion) {
+		if s.beforeFailing != nil {
+			s.beforeFailing()
+		}
+		return nil, errFailingWrite
+	}
+	return s.DocumentStore.CreateDocumentVersion(ctx, docID, version, files)
+}
+
+// TestRestoreDocument_RollbackRestoresPredecessors covers merges into storeconn
+// that no check of the chain can refuse up front, because they fail for another
+// reason after the metadata of a version was inserted.
+func TestRestoreDocument_RollbackRestoresPredecessors(t *testing.T) {
+	docID, versions, docWith := newRestoreTestBackup(t)
+	v0, v1, v2, v3, v4, v5 := versions[0], versions[1], versions[2], versions[3], versions[4], versions[5]
+
+	// newConns returns a conn, and one on the same stores that fails to write
+	// the files of failVersion.
+	newConns := func(t *testing.T, failVersion docdb.VersionTime) (conn, failing docdb.Conn, failingStore *failingWriteStore) {
+		t.Helper()
+		s3fixtures.FixtureCleanBucket(t)
+		failingStore = &failingWriteStore{
+			DocumentStore: s3fixtures.FixtureGlobalDocumentStore(t),
+			failVersion:   failVersion,
+		}
+		return storeconn.New(failingStore.DocumentStore, pgstore.NewMetadataStore()),
+			storeconn.New(failingStore, pgstore.NewMetadataStore()),
+			failingStore
+	}
+
+	t.Run("keeps a link stored before the merge", func(t *testing.T) {
+		ctx := pgfixtures.FixtureCtxWithTestTx(t)
+		conn, failing, _ := newConns(t, v1)
+		require.NoError(t, conn.RestoreDocument(ctx, docWith(v1, v4), false))
+		_, err := conn.DeleteDocumentVersion(ctx, docID, v1)
+		require.NoError(t, err)
+		require.NoError(t, conn.RestoreDocument(ctx, docWith(v0), false))
+		want := map[docdb.VersionTime]*docdb.VersionTime{v0: nil, v4: &v1}
+		require.Equal(t, want, predecessorsOf(t, ctx, conn, docID))
+
+		// v4 is once a version only the destination has and once the version of
+		// the backup that follows the inserted one.
+		for _, backup := range []*docdb.HashedDocument{docWith(v0, v1), docWith(v0, v1, v4)} {
+			require.ErrorIs(t, failing.RestoreDocument(ctx, backup, false), errFailingWrite)
+			require.Equal(t, want, predecessorsOf(t, ctx, conn, docID))
+		}
+
+		// The same merge still completes the chain once the write succeeds.
+		require.NoError(t, conn.RestoreDocument(ctx, docWith(v0, v1), false))
+		require.Equal(t,
+			map[docdb.VersionTime]*docdb.VersionTime{v0: nil, v1: &v0, v4: &v1},
+			predecessorsOf(t, ctx, conn, docID))
+	})
+
+	t.Run("undoes the relinks of the merge", func(t *testing.T) {
+		ctx := pgfixtures.FixtureCtxWithTestTx(t)
+		conn, failing, _ := newConns(t, v2)
+		require.NoError(t, conn.RestoreDocument(ctx, docWith(v0, v3), false))
+
+		require.ErrorIs(t, failing.RestoreDocument(ctx, docWith(v0, v1, v2, v3), false), errFailingWrite)
+		require.Equal(t,
+			map[docdb.VersionTime]*docdb.VersionTime{v0: nil, v3: &v0},
+			predecessorsOf(t, ctx, conn, docID))
+	})
+
+	// Another writer deletes v3 after the merge handed it from v0 to v1, which
+	// makes v4 name v1. v4 did not do so before the merge.
+	t.Run("relinks a version whose predecessor was deleted meanwhile", func(t *testing.T) {
+		ctx := pgfixtures.FixtureCtxWithTestTx(t)
+		conn, failing, failingStore := newConns(t, v1)
+		require.NoError(t, conn.RestoreDocument(ctx, docWith(v0, v3, v4), false))
+		failingStore.beforeFailing = func() {
+			_, err := conn.DeleteDocumentVersion(ctx, docID, v3)
+			require.NoError(t, err)
+			require.Equal(t, &v1, predecessorsOf(t, ctx, conn, docID)[v4])
+		}
+
+		require.ErrorIs(t, failing.RestoreDocument(ctx, docWith(v0, v1, v3), false), errFailingWrite)
+		require.Equal(t,
+			map[docdb.VersionTime]*docdb.VersionTime{v0: nil, v4: &v0},
+			predecessorsOf(t, ctx, conn, docID))
+	})
+
+	// Two merges insert v1 and fail. The first one relinks v4 to v1 while the
+	// second one is running, and undoes that before the second one inserts v1.
+	t.Run("undoes its relink after another failed merge", func(t *testing.T) {
+		ctx := pgfixtures.FixtureCtxWithTestTx(t)
+		conn, failing, failingStore := newConns(t, v1)
+		require.NoError(t, conn.RestoreDocument(ctx, docWith(v0, v4), false))
+		backup := docWith(v0, v1, v4)
+
+		metadataStore := &interceptingMetadataStore{MetadataStore: pgstore.NewMetadataStore()}
+		second := storeconn.New(failingStore, metadataStore)
+		// The second merge has listed the versions when it looks up the company.
+		// The first one gets as far as its failing write, where the second one
+		// continues up to its insert of v1, before which the first one returns.
+		firstWrites, secondInserts := make(chan struct{}), make(chan struct{})
+		firstErr := make(chan error, 1)
+		metadataStore.afterListing = func() {
+			failingStore.beforeFailing = func() {
+				failingStore.beforeFailing = nil
+				close(firstWrites)
+				<-secondInserts
+			}
+			go func() { firstErr <- failing.RestoreDocument(ctx, backup, false) }()
+			select {
+			case <-firstWrites:
+			case err := <-firstErr:
+				require.FailNow(t, "the first merge returned before writing files", "error: %v", err)
+			}
+		}
+		metadataStore.beforeInsert = func() {
+			close(secondInserts)
+			require.ErrorIs(t, <-firstErr, errFailingWrite)
+		}
+
+		require.ErrorIs(t, second.RestoreDocument(ctx, backup, false), errFailingWrite)
+		require.Equal(t,
+			map[docdb.VersionTime]*docdb.VersionTime{v0: nil, v4: &v0},
+			predecessorsOf(t, ctx, conn, docID))
+	})
+
+	// v3 named the deleted v1 before the merge. Another writer deletes v3, which
+	// makes v4 name v1 instead, and the refused merge must not change that.
+	t.Run("keeps a link another writer handed over", func(t *testing.T) {
+		ctx := pgfixtures.FixtureCtxWithTestTx(t)
+		conn, failing, failingStore := newConns(t, v1)
+		require.NoError(t, conn.RestoreDocument(ctx, docWith(v1, v3, v4), false))
+		_, err := conn.DeleteDocumentVersion(ctx, docID, v1)
+		require.NoError(t, err)
+		require.NoError(t, conn.RestoreDocument(ctx, docWith(v0), false))
+		failingStore.beforeFailing = func() {
+			_, err := conn.DeleteDocumentVersion(ctx, docID, v3)
+			require.NoError(t, err)
+		}
+
+		require.ErrorIs(t, failing.RestoreDocument(ctx, docWith(v0, v1), false), errFailingWrite)
+		require.Equal(t,
+			map[docdb.VersionTime]*docdb.VersionTime{v0: nil, v4: &v1},
+			predecessorsOf(t, ctx, conn, docID))
+	})
+
+	// v4 named the deleted v1 before the merge. Another writer replaces it with
+	// v5, which must not keep naming the removed version.
+	t.Run("relinks a version that replaced the kept successor", func(t *testing.T) {
+		ctx := pgfixtures.FixtureCtxWithTestTx(t)
+		conn, failing, failingStore := newConns(t, v1)
+		require.NoError(t, conn.RestoreDocument(ctx, docWith(v1, v4), false))
+		_, err := conn.DeleteDocumentVersion(ctx, docID, v1)
+		require.NoError(t, err)
+		require.NoError(t, conn.RestoreDocument(ctx, docWith(v0), false))
+		failingStore.beforeFailing = func() {
+			_, err := conn.DeleteDocumentVersion(ctx, docID, v4)
+			require.NoError(t, err)
+			appendTestVersion(t, ctx, conn, docID, v5)
+		}
+
+		require.ErrorIs(t, failing.RestoreDocument(ctx, docWith(v0, v1), false), errFailingWrite)
+		require.Equal(t,
+			map[docdb.VersionTime]*docdb.VersionTime{v0: nil, v5: &v0},
+			predecessorsOf(t, ctx, conn, docID))
+	})
+
+	// Validate accepts two versions that are the same once truncated to
+	// milliseconds. The second one is refused, after the first one took v4 over.
+	t.Run("undoes its relink after a refused duplicate", func(t *testing.T) {
+		ctx := pgfixtures.FixtureCtxWithTestTx(t)
+		conn, _, _ := newConns(t, v1)
+		require.NoError(t, conn.RestoreDocument(ctx, docWith(v0, v4), false))
+		backup := docWith(v0, v1, v4)
+		backup.Versions[docdb.VersionTime{Time: v1.Time.Add(time.Microsecond)}] = backup.Versions[v1]
+
+		require.ErrorAs(t, conn.RestoreDocument(ctx, backup, false), &docdb.ErrVersionAlreadyExists{})
+		require.Equal(t,
+			map[docdb.VersionTime]*docdb.VersionTime{v0: nil, v4: &v0},
+			predecessorsOf(t, ctx, conn, docID))
+	})
+
+	// A version another writer appends to an inserted one before the merge fails
+	// was not stored before the call, so it must not keep naming the removed
+	// version.
+	t.Run("relinks a version appended meanwhile", func(t *testing.T) {
+		ctx := pgfixtures.FixtureCtxWithTestTx(t)
+		conn, failing, failingStore := newConns(t, v1)
+		require.NoError(t, conn.RestoreDocument(ctx, docWith(v0), false))
+		failingStore.beforeFailing = func() { appendTestVersion(t, ctx, conn, docID, v2) }
+
+		require.ErrorIs(t, failing.RestoreDocument(ctx, docWith(v0, v1), false), errFailingWrite)
+		require.Equal(t,
+			map[docdb.VersionTime]*docdb.VersionTime{v0: nil, v2: &v0},
+			predecessorsOf(t, ctx, conn, docID))
+	})
 }
 
 func TestAddDocumentVersion_FileDeltasAgreeAcrossImplementations(t *testing.T) {
