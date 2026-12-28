@@ -326,7 +326,7 @@ func (c *Conn) latestDocumentVersionInfo(ctx context.Context, docID uu.ID) (vers
 	}
 
 	var latestVersion docdb.VersionTime
-	skipped, err := enumVersionDirs(ctx, docDir, docID, func(version docdb.VersionTime, dir fs.File) {
+	skipped, err := enumVersionDirs(ctx, docDir, docID, func(version docdb.VersionTime, dir fs.File, _ *docdb.VersionTime) {
 		if version.Time.After(latestVersion.Time) {
 			latestVersion = version
 			versionDir = dir
@@ -479,7 +479,7 @@ func (c *Conn) DocumentVersions(ctx context.Context, docID uu.ID) (versions []do
 		return nil, err
 	}
 
-	versions, skipped, err := c.documentVersions(ctx, docID)
+	versions, skipped, err := c.documentVersions(ctx, docID, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -499,15 +499,21 @@ func (c *Conn) DocumentVersions(ctx context.Context, docID uu.ID) (versions []do
 // with the number of version directories the enumeration could not account
 // for. See enumVersionDirs: a caller that reads versions can ignore skipped, a
 // caller that acts destructively on an empty result cannot.
-func (c *Conn) documentVersions(ctx context.Context, docID uu.ID) (versions []docdb.VersionTime, skipped int, err error) {
-	defer errs.WrapWithFuncParams(&err, ctx, docID)
+// If supplied, onVersion sees each version with its stored predecessor, nil for
+// a first version, during the same scan that checks the info files, in
+// directory order.
+func (c *Conn) documentVersions(ctx context.Context, docID uu.ID, onVersion func(version docdb.VersionTime, prev *docdb.VersionTime)) (versions []docdb.VersionTime, skipped int, err error) {
+	defer errs.WrapWithFuncParams(&err, ctx, docID, onVersion)
 
 	docDir := c.documentDir(docID)
 	if err = checkDir(docDir, docdb.NewErrDocumentNotFound(docID)); err != nil {
 		return nil, 0, err
 	}
-	skipped, err = enumVersionDirs(ctx, docDir, docID, func(version docdb.VersionTime, dir fs.File) {
+	skipped, err = enumVersionDirs(ctx, docDir, docID, func(version docdb.VersionTime, _ fs.File, prev *docdb.VersionTime) {
 		versions = append(versions, version)
+		if onVersion != nil {
+			onVersion(version, prev)
+		}
 	})
 	if err != nil {
 		return nil, 0, err
@@ -534,7 +540,7 @@ func (c *Conn) documentVersions(ctx context.Context, docID uu.ID) (versions []do
 // version of the document at all — an interrupted copy, a manual backup — and
 // counting it kept a document with no versions left alive forever, in a state
 // newVersionInfo rejects and only DeleteDocument could clear.
-func enumVersionDirs(ctx context.Context, docDir fs.File, docID uu.ID, callback func(version docdb.VersionTime, dir fs.File)) (skipped int, err error) {
+func enumVersionDirs(ctx context.Context, docDir fs.File, docID uu.ID, callback func(version docdb.VersionTime, dir fs.File, prev *docdb.VersionTime)) (skipped int, err error) {
 	err = docDir.ListDirInfo(ctx, func(dirInfo *fs.FileInfo) error {
 		if !dirInfo.IsDir || dirInfo.IsHidden {
 			return nil
@@ -567,7 +573,8 @@ func enumVersionDirs(ctx context.Context, docDir fs.File, docID uu.ID, callback 
 		// of stat'ing it, paid on every enumeration. The alternative is an
 		// enumeration that promises more than it checked.
 		infoFile := docDir.Join(version.String() + ".json")
-		if infoErr := checkVersionInfoFileDecodable(ctx, infoFile); infoErr != nil {
+		info, _, infoErr := readVersionInfoJSON(ctx, infoFile)
+		if infoErr != nil {
 			versionFiles, listErr := dirInfo.File.ListDirMax(ctx, 20)
 			if listErr != nil {
 				log.ErrorCtx(ctx, "Error listing document version directory").Err(listErr).Log()
@@ -583,27 +590,10 @@ func enumVersionDirs(ctx context.Context, docDir fs.File, docID uu.ID, callback 
 			skipped++
 			return nil
 		}
-		callback(version, dirInfo.File)
+		callback(version, dirInfo.File, info.PrevVersion)
 		return nil
 	})
 	return skipped, err
-}
-
-// checkVersionInfoFileDecodable reports why a version info JSON file cannot be
-// used, or nil when it decodes. It is the screen enumVersionDirs applies, so it
-// must answer the same question the later read asks: whether readAndFixVersionInfoJSON
-// would succeed.
-//
-// Decoding here never rewrites a legacy-format file the way
-// readAndFixVersionInfoJSON does with writeFixedVersion. Enumerating a document
-// must not write to it, and the rewrite still happens on the read that follows.
-func checkVersionInfoFileDecodable(ctx context.Context, file fs.File) error {
-	data, err := file.ReadAll(ctx)
-	if err != nil {
-		return err
-	}
-	_, _, err = unmarshalVersionInfoJSON(data)
-	return err
 }
 
 func (c *Conn) documentVersionInfo(ctx context.Context, docID uu.ID, version docdb.VersionTime) (versionInfo *docdb.VersionInfo, docDir fs.File, err error) {
@@ -907,7 +897,7 @@ func (c *Conn) DeleteDocumentVersion(ctx context.Context, docID uu.ID, version d
 		err = errors.Join(err, relinkSuccessorsOfDeletedVersion(ctx, docDir, docID, version, *deletedPrevVersion))
 	}
 
-	leftVersions, skipped, lErr := c.documentVersions(ctx, docID)
+	leftVersions, skipped, lErr := c.documentVersions(ctx, docID, nil)
 	err = errors.Join(err, lErr)
 	// An empty result is only permission to delete the document when the
 	// enumeration actually established that nothing is left. It does not when
@@ -1515,7 +1505,11 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 	}
 
 	var (
-		existingVersions []docdb.VersionTime
+		versionTimes       = doc.VersionTimes()
+		existingVersionSet map[int64]bool
+		// relinkSuccessors holds the stored version to relink for the versions
+		// of the backup that take one over, by versionTimeKey.
+		relinkSuccessors map[int64]docdb.VersionTime
 		prevVersion      *docdb.VersionTime
 		prevVersionDir   fs.File
 	)
@@ -1525,8 +1519,10 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 		if err != nil {
 			return err
 		}
-		var skipped int
-		existingVersions, skipped, err = c.documentVersions(ctx, doc.ID)
+		// The stored links are read, since the order of the timestamps alone
+		// cannot tell which version follows which.
+		chain := newVersionChain()
+		existingVersions, skipped, err := c.documentVersions(ctx, doc.ID, chain.add)
 		if err != nil {
 			return err
 		}
@@ -1550,6 +1546,13 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 		// newer versions move the document to another company restores that
 		// move instead of being refused as a mismatch.
 		err = docdb.CheckRestoreCompanyID(doc, existingVersions, currCompanyID)
+		if err != nil {
+			return err
+		}
+		// Checked for all versions before the first one is written, so a merge
+		// that is refused has not touched the document.
+		existingVersionSet = versionTimeSet(existingVersions)
+		relinkSuccessors, err = chain.insertMissing(doc.ID, versionTimes, existingVersionSet)
 		if err != nil {
 			return err
 		}
@@ -1614,10 +1617,8 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 	// company marker has to be re-derived at the end.
 	var latestWritten *docdb.VersionTime
 
-	versionTimes := doc.VersionTimes()
-	existingVersionSet := versionTimeSet(existingVersions)
-	for i, v := range versionTimes {
-		if !recreate && existingVersionSet[versionTimeKey(v)] {
+	for _, v := range versionTimes {
+		if existingVersionSet[versionTimeKey(v)] {
 			prevVersion = &v
 			prevVersionDir = docDir.Join(v.String())
 			continue
@@ -1661,44 +1662,19 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 		}
 		createdInfoFiles = append(createdInfoFiles, infoFile)
 
-		// A version written back into the middle of an existing chain has to
-		// take back the successor that DeleteDocumentVersion relinked to this
-		// version's own predecessor when it was removed. Only a version of the
-		// backup is ever taken over, and only while it still chains off that
-		// same predecessor, which is the rule storeconn restores by (see
-		// storeconn.CreateDocumentVersionInput.RelinkSuccessor): no property of
-		// a stored version identifies it as this one's successor, and a version
-		// the destination has but the backup does not is kept as-is rather than
-		// adopted.
-		//
-		// The successor to take back is the backup's next version that the
-		// destination actually holds, not simply the next one in the backup.
-		// Two adjacent missing versions otherwise name one that is not there
-		// yet: nothing is relinked, and the version that does chain off the
-		// predecessor stays on it — restoring v1 and v2 into a destination
-		// holding v0 and v3 of v0→v1→v2→v3 named the absent v2 while filling
-		// v1 in, left v3 on v0 and forked the chain. Scanning forward relinks
-		// v3 onto v1 and then onto v2 as each of them is filled in, the same
-		// way storeconn's merge-restore does.
-		if !recreate {
-			for j := i + 1; j < len(versionTimes); j++ {
-				if !existingVersionSet[versionTimeKey(versionTimes[j])] {
-					continue
-				}
-				var relinked *relinkedInfoFile
-				relinked, err = relinkSuccessorInfoFile(ctx, docDir, doc.ID, versionTimes[j], prevVersion, v)
-				if err != nil {
-					return err
-				}
-				// Only the content from before this call can undo it: a
-				// successor that a run of restored versions is filled in front
-				// of is rewritten once per version, and every rewrite but the
-				// first saves what an earlier one of them wrote.
-				if relinked != nil && !relinkedInfoFileSaved[relinked.file] {
-					relinkedInfoFileSaved[relinked.file] = true
-					relinkedInfoFiles = append(relinkedInfoFiles, *relinked)
-				}
-				break
+		if successor, ok := relinkSuccessors[versionTimeKey(v)]; ok {
+			var relinked *relinkedInfoFile
+			relinked, err = relinkSuccessorInfoFile(ctx, docDir, doc.ID, successor, prevVersion, v)
+			if err != nil {
+				return err
+			}
+			// Only the content from before this call can undo it: a
+			// successor that a run of restored versions is filled in front
+			// of is rewritten once per version, and every rewrite but the
+			// first saves what an earlier one of them wrote.
+			if relinked != nil && !relinkedInfoFileSaved[relinked.file] {
+				relinkedInfoFileSaved[relinked.file] = true
+				relinkedInfoFiles = append(relinkedInfoFiles, *relinked)
 			}
 		}
 
@@ -1736,6 +1712,128 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 		}
 	}
 	return nil
+}
+
+// versionChain holds the predecessor that every version of a document names,
+// keyed by versionTimeKey. RestoreDocument uses it to refuse a version that
+// would break the chain before writing anything, which storeconn leaves to the
+// unique indexes of its database.
+type versionChain struct {
+	predecessors map[int64]int64
+	successors   map[int64]int // number of versions naming the key as predecessor
+	hasFirst     bool          // whether a version has no predecessor
+}
+
+func newVersionChain() *versionChain {
+	return &versionChain{
+		predecessors: make(map[int64]int64),
+		successors:   make(map[int64]int),
+	}
+}
+
+// add records a version with the predecessor it names, nil for a first version.
+func (c *versionChain) add(version docdb.VersionTime, prev *docdb.VersionTime) {
+	if prev == nil {
+		c.hasFirst = true
+		return
+	}
+	c.predecessors[versionTimeKey(version)] = versionTimeKey(*prev)
+	c.successors[versionTimeKey(*prev)]++
+}
+
+// insertMissing inserts every version of a backup that is not stored after the
+// version before it in the backup. versions are all versions of the backup in
+// ascending order. It returns the stored version that has to be relinked to an
+// inserted one, by the versionTimeKey of the inserted version, or the error of
+// insert for the first version that would break the chain.
+//
+// A version written back into the middle of an existing chain has to
+// take back the successor that DeleteDocumentVersion relinked to this
+// version's own predecessor when it was removed. Only a version of the
+// backup is ever taken over, and only while it still chains off that
+// same predecessor, which is the rule storeconn restores by (see
+// storeconn.CreateDocumentVersionInput.RelinkSuccessor): no property of
+// a stored version identifies it as this one's successor, and a version
+// the destination has but the backup does not is kept as-is rather than
+// adopted.
+//
+// The successor to take back is the backup's next version that the
+// destination actually holds, not simply the next one in the backup.
+// Two adjacent missing versions otherwise name one that is not there
+// yet: nothing is relinked, and the version that does chain off the
+// predecessor stays on it — restoring v1 and v2 into a destination
+// holding v0 and v3 of v0→v1→v2→v3 named the absent v2 while filling
+// v1 in, left v3 on v0 and forked the chain. Scanning forward relinks
+// v3 onto v1 and then onto v2 as each of them is filled in, the same
+// way storeconn's merge-restore does.
+func (c *versionChain) insertMissing(docID uu.ID, versions []docdb.VersionTime, stored map[int64]bool) (relinkSuccessors map[int64]docdb.VersionTime, err error) {
+	relinkSuccessors = make(map[int64]docdb.VersionTime)
+	for i, version := range versions {
+		if stored[versionTimeKey(version)] {
+			continue
+		}
+		var prev, successor *docdb.VersionTime
+		if i > 0 {
+			prev = &versions[i-1]
+		}
+		for j := i + 1; j < len(versions); j++ {
+			if stored[versionTimeKey(versions[j])] {
+				successor = &versions[j]
+				break
+			}
+		}
+		relink, err := c.insert(docID, version, prev, successor)
+		if err != nil {
+			return nil, err
+		}
+		if relink {
+			relinkSuccessors[versionTimeKey(version)] = *successor
+		}
+	}
+	return relinkSuccessors, nil
+}
+
+// insert adds version after prev and reports whether successor has to be
+// relinked from prev to version, which is the case if it names prev. successor
+// is the only version that may move, nil if there is none.
+//
+// It returns the errors storeconn returns, and changes nothing, if this would
+// add
+//   - a second version without a predecessor: ErrDocumentAlreadyExists.
+//   - another version naming prev, or by the relink another one naming version:
+//     ErrDocumentChanged. A version can be named before it is inserted, because
+//     the successor of a deleted first version keeps naming it. That alone is
+//     no conflict: inserting the deleted version again completes the chain.
+//
+// A fork that is already stored, which earlier releases could leave behind, is
+// not refused as long as the insert does not add to it.
+func (c *versionChain) insert(docID uu.ID, version docdb.VersionTime, prev, successor *docdb.VersionTime) (relinkSuccessor bool, err error) {
+	if prev == nil {
+		if c.hasFirst {
+			return false, docdb.NewErrDocumentAlreadyExists(docID)
+		}
+		c.add(version, nil)
+		return false, nil
+	}
+
+	versionKey, prevKey := versionTimeKey(version), versionTimeKey(*prev)
+	if successor != nil {
+		successorPrevKey, hasPrev := c.predecessors[versionTimeKey(*successor)]
+		relinkSuccessor = hasPrev && successorPrevKey == prevKey
+	}
+	if relinkSuccessor {
+		// version takes the place of successor after prev, so only version
+		// gets one more successor.
+		if c.successors[versionKey] > 0 {
+			return false, docdb.NewErrDocumentChanged(docID, *prev)
+		}
+		c.successors[prevKey]--
+		c.add(*successor, &version)
+	} else if c.successors[prevKey] > 0 {
+		return false, docdb.NewErrDocumentChanged(docID, *prev)
+	}
+	c.add(version, prev)
+	return relinkSuccessor, nil
 }
 
 // relinkedInfoFile is the original content of a version info file that
@@ -1819,7 +1917,7 @@ func relinkSuccessorsOfDeletedVersion(ctx context.Context, docDir fs.File, docID
 	var versions []docdb.VersionTime
 	// A version whose info file could not be read names no successor to relink
 	// and is skipped here as it is everywhere else, so the count is discarded.
-	_, err = enumVersionDirs(ctx, docDir, docID, func(version docdb.VersionTime, _ fs.File) {
+	_, err = enumVersionDirs(ctx, docDir, docID, func(version docdb.VersionTime, _ fs.File, _ *docdb.VersionTime) {
 		versions = append(versions, version)
 	})
 	if err != nil {
@@ -1874,16 +1972,22 @@ func versionTimeSet(versions []docdb.VersionTime) map[int64]bool {
 	return set
 }
 
+// readVersionInfoJSON decodes the info file without rewriting legacy data.
+// Enumeration needs the predecessor but must leave the file untouched.
+func readVersionInfoJSON(ctx context.Context, file fs.File) (versionInfo *docdb.VersionInfo, legacyFormat bool, err error) {
+	data, err := file.ReadAll(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	return unmarshalVersionInfoJSON(data)
+}
+
 // readAndFixVersionInfoJSON reads a VersionInfo from a JSON file.
 // It handles a legacy format where ModifiedFiles was misspelled as "ModidfiedFiles".
 // If writeFixedVersion is true and the legacy field is found, the file is rewritten
 // with the corrected field name.
 func readAndFixVersionInfoJSON(ctx context.Context, file fs.File, writeFixedVersion bool) (versionInfo *docdb.VersionInfo, err error) {
-	data, err := file.ReadAll(ctx)
-	if err != nil {
-		return nil, err
-	}
-	versionInfo, legacyFormat, err := unmarshalVersionInfoJSON(data)
+	versionInfo, legacyFormat, err := readVersionInfoJSON(ctx, file)
 	if err != nil {
 		return nil, err
 	}

@@ -9,6 +9,7 @@ import (
 	"unger.software/go-fs"
 
 	"github.com/domonda/go-docdb"
+	"github.com/domonda/go-docdb/localfsdb"
 	"github.com/domonda/go-docdb/storeconn"
 	"github.com/domonda/go-docdb/storeconn/pgstore"
 	"github.com/domonda/go-docdb/storeconn/pgstore/pgfixtures"
@@ -602,6 +603,60 @@ func TestDeleteDocumentVersion_ChainsAgreeAcrossImplementations(t *testing.T) {
 		require.NoError(t, err, backend.name)
 		require.Equal(t, &v0, prevVersionOf(v2),
 			"%s: the successor of a deleted genesis version keeps naming it", backend.name)
+	}
+}
+
+// TestRestoreDocument_ConflictsAgreeAcrossImplementations holds both
+// implementations to the same error and an unchanged destination when a merge
+// would leave two versions naming the same predecessor, or two versions without
+// one. storeconn refuses them through unique indexes, localfsdb has none and
+// checks the stored predecessors itself.
+func TestRestoreDocument_ConflictsAgreeAcrossImplementations(t *testing.T) {
+	var (
+		companyID = uu.IDv7()
+		docID     = uu.IDv7()
+		v0        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.000")
+		v1        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.001")
+		v2        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.002")
+	)
+
+	source := localfsdb.NewTestConn(t)
+	createSyncTestDocVersions(t, t.Context(), source, companyID, docID, uu.IDv7(), "a.txt", "b.txt", "c.txt")
+	full, err := docdb.ReadHashedDocument(t.Context(), source, docID)
+	require.NoError(t, err)
+	docWith := func(versions ...docdb.VersionTime) *docdb.HashedDocument {
+		doc := *full
+		doc.Versions = make(map[docdb.VersionTime]*docdb.HashedVersion, len(versions))
+		for _, version := range versions {
+			doc.Versions[version] = full.Versions[version]
+		}
+		return &doc
+	}
+
+	for _, tc := range []struct {
+		name         string
+		backup, dest *docdb.HashedDocument
+		wantErr      error
+	}{
+		{"second successor", docWith(v0, v1), docWith(v0, v2), docdb.NewErrDocumentChanged(docID, v0)},
+		{"second first version", docWith(v0), docWith(v1), docdb.NewErrDocumentAlreadyExists(docID)},
+		{"first version before a shared one", docWith(v0, v1), docWith(v1), docdb.NewErrDocumentAlreadyExists(docID)},
+	} {
+		for _, backend := range syncBackends() {
+			t.Run(tc.name+"/"+backend.name, func(t *testing.T) {
+				ctx := syncTestContext(t, backend)
+				conn := backend.newConn(t)
+				require.NoError(t, conn.RestoreDocument(ctx, tc.dest, false))
+				before, err := docdb.ReadHashedDocument(ctx, conn, docID)
+				require.NoError(t, err)
+
+				require.ErrorIs(t, conn.RestoreDocument(ctx, tc.backup, false), tc.wantErr)
+
+				after, err := docdb.ReadHashedDocument(ctx, conn, docID)
+				require.NoError(t, err)
+				require.Equal(t, before, after)
+			})
+		}
 	}
 }
 

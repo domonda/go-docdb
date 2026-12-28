@@ -243,11 +243,13 @@ in-memory backup. It supports two modes:
   failure leaves the document absent until retried. Safe for the `SyncDocument`
   flow where the source still holds the data.
 - **`recreate=false`** — additive merge: create if missing; otherwise keep
-  versions that are fully stored and write what is missing. The company check is
-  `docdb.CheckRestoreCompanyID`, which compares the stored company against the
-  one the backup names for the destination's own latest version, so a backup
-  whose newer versions move the document is restored as that move rather than
-  refused as a mismatch. A real mismatch aborts without changes.
+  versions that are fully stored and write what is missing, refusing merges
+  that would fork the chain (`docdb.ErrDocumentChanged`) or add a second
+  version without a predecessor (`docdb.ErrDocumentAlreadyExists`). The company
+  check is `docdb.CheckRestoreCompanyID`, which compares the stored company
+  against the one the backup names for the destination's own latest version, so
+  a backup whose newer versions move the document is restored as that move
+  rather than refused as a mismatch. A real mismatch aborts without changes.
 
 A version is only skipped when the `MetadataStore` holds it **and** the
 `DocumentStore` holds every one of its files, which `versionsFullyStored` checks
@@ -416,9 +418,10 @@ already-used `PreviousVersion` with `docdb.ErrDocumentChanged` — the optimisti
 concurrency conflict the type was declared for. The loser redoes its work from
 the new latest version. `pgstore` enforces this with the unique index
 `document_version_one_successor_per_version_idx` on `(document_id, prev_version)`;
-`localfsdb` needs no equivalent because it serializes writers per document with a
-mutex, which `storeconn` cannot do — its writers are separate processes sharing
-Postgres and S3.
+for concurrent appends `localfsdb` needs no equivalent because it serializes
+writers per document with a mutex, which `storeconn` cannot do — its writers are
+separate processes sharing Postgres and S3 (for merge-restores, `localfsdb`
+checks the stored predecessor links itself).
 
 The one existing version that may be re-chained onto a new one is the successor
 named by `CreateDocumentVersionInput.RelinkSuccessor`, and only `RestoreDocument`

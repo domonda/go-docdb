@@ -2203,6 +2203,201 @@ func TestRestoreDocumentRelinksSuccessorAcrossAdjacentMissingVersions(t *testing
 	require.NoError(t, restored.Validate())
 }
 
+func TestRestoreDocumentDestinationOnlySuccessor(t *testing.T) {
+	var (
+		ctx       = t.Context()
+		companyID = uu.IDFrom("3a4f1c2e-7b8d-4e9a-b1c2-d3e4f5a6b7c8")
+		docID     = uu.IDFrom("11111111-2222-4333-8444-555555555555")
+		userID    = uu.IDFrom("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+		v0        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.000")
+		v1        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.001")
+		v2        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.002")
+		v3        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.003")
+		v4        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.004")
+	)
+
+	for _, tc := range []struct {
+		name   string
+		source []docdb.VersionTime
+		dest   []docdb.VersionTime
+		base   docdb.VersionTime
+	}{
+		{"destination ends with its own successor", []docdb.VersionTime{v0, v1}, []docdb.VersionTime{v0, v2}, v0},
+		{"a later shared version follows the conflict", []docdb.VersionTime{v0, v2, v3}, []docdb.VersionTime{v0, v1, v3}, v0},
+		{"a conflict rolls back an earlier relink", []docdb.VersionTime{v0, v1, v2, v4}, []docdb.VersionTime{v0, v2, v3}, v2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, backup := newTestDocVersions(t, companyID, docID, userID, tc.source...)
+			target, before := newTestDocVersions(t, companyID, docID, userID, tc.dest...)
+
+			// Both histories continue from the same base. The destination's
+			// successor cannot be relinked because it is absent from the backup.
+			err := target.RestoreDocument(ctx, backup, false)
+			require.ErrorIs(t, err, docdb.NewErrDocumentChanged(docID, tc.base))
+
+			after, err := docdb.ReadHashedDocument(ctx, target, docID)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+			for i, version := range tc.dest[1:] {
+				info, err := target.DocumentVersionInfo(ctx, docID, version)
+				require.NoError(t, err)
+				require.Equal(t, &tc.dest[i], info.PrevVersion)
+			}
+		})
+	}
+
+	t.Run("a destination-only tail does not block filling an earlier gap", func(t *testing.T) {
+		_, full := newTestDocVersions(t, companyID, docID, userID, v0, v1, v2, v3)
+		target := localfsdb.NewTestConn(t)
+		require.NoError(t, target.RestoreDocument(ctx, withoutVersions(full, v1), false))
+		require.NoError(t, target.RestoreDocument(ctx, withoutVersions(full, v3), false))
+
+		restored, err := docdb.ReadHashedDocument(ctx, target, docID)
+		require.NoError(t, err)
+		require.Equal(t, full, restored)
+	})
+}
+
+// TestRestoreDocumentForkAfterDeletedFirstVersion covers the forks that need a
+// version naming a predecessor the document no longer has: the successor of a
+// deleted first version keeps naming it. Merging a backup that starts elsewhere
+// then puts a second, unconnected chain next to it, and a later merge that
+// connects the two can fork the result although no version found only on the
+// destination follows the one it is filled in after.
+func TestRestoreDocumentForkAfterDeletedFirstVersion(t *testing.T) {
+	var (
+		ctx       = t.Context()
+		companyID = uu.IDFrom("3a4f1c2e-7b8d-4e9a-b1c2-d3e4f5a6b7c8")
+		docID     = uu.IDFrom("11111111-2222-4333-8444-555555555555")
+		userID    = uu.IDFrom("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+		versions  = make([]docdb.VersionTime, 5)
+	)
+	for i := range versions {
+		versions[i] = docdb.MustVersionTimeFromString(fmt.Sprintf("2024-01-01_00-00-00.%03d", i))
+	}
+	v0, v1, v2, v3, v4 := versions[0], versions[1], versions[2], versions[3], versions[4]
+	_, full := newTestDocVersions(t, companyID, docID, userID, versions...)
+
+	for _, tc := range []struct {
+		name string
+		// dest is left with its second version naming the deleted first one.
+		dest, otherChain, backup []docdb.VersionTime
+	}{
+		// v4 already names v1, and v2 would be relinked to it as well.
+		{"the restored version already has a successor", []docdb.VersionTime{v1, v4}, []docdb.VersionTime{v0, v2}, []docdb.VersionTime{v0, v1, v2}},
+		// v4 is in the backup and names v0, but the version handed over is the
+		// next stored one, v3, which names the deleted v2.
+		{"another version of the backup keeps the predecessor", []docdb.VersionTime{v2, v3}, []docdb.VersionTime{v0, v4}, []docdb.VersionTime{v0, v1, v3, v4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			only := func(keep []docdb.VersionTime) *docdb.HashedDocument {
+				return withoutVersions(full, slices.DeleteFunc(slices.Clone(versions), func(v docdb.VersionTime) bool {
+					return slices.Contains(keep, v)
+				})...)
+			}
+			target := localfsdb.NewTestConn(t)
+			require.NoError(t, target.RestoreDocument(ctx, only(tc.dest), false))
+			_, err := target.DeleteDocumentVersion(ctx, docID, tc.dest[0])
+			require.NoError(t, err)
+			require.NoError(t, target.RestoreDocument(ctx, only(tc.otherChain), false))
+			before, err := docdb.ReadHashedDocument(ctx, target, docID)
+			require.NoError(t, err)
+
+			err = target.RestoreDocument(ctx, only(tc.backup), false)
+			require.ErrorIs(t, err, docdb.NewErrDocumentChanged(docID, v0))
+
+			after, err := docdb.ReadHashedDocument(ctx, target, docID)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+		})
+	}
+}
+
+// TestRestoreDocumentIntoStoredFork asserts that a fork left behind by a release
+// that did not refuse it yet does not keep a version from being restored, as
+// long as the restore does not add to the fork.
+func TestRestoreDocumentIntoStoredFork(t *testing.T) {
+	var (
+		ctx       = t.Context()
+		companyID = uu.IDFrom("3a4f1c2e-7b8d-4e9a-b1c2-d3e4f5a6b7c8")
+		docID     = uu.IDFrom("11111111-2222-4333-8444-555555555555")
+		userID    = uu.IDFrom("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+		v0        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.000")
+		v1        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.001")
+		v2        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.002")
+		v3        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.003")
+	)
+	_, full := newTestDocVersions(t, companyID, docID, userID, v0, v1, v2, v3)
+	target, documentsDir, _ := newTestConnDirs(t)
+	require.NoError(t, target.RestoreDocument(ctx, full, false))
+	_, err := target.DeleteDocumentVersion(ctx, docID, v1)
+	require.NoError(t, err)
+
+	// Make v3 name v0, which v2 names too.
+	info, err := target.DocumentVersionInfo(ctx, docID, v3)
+	require.NoError(t, err)
+	info.PrevVersion = &v0
+	require.NoError(t, info.WriteJSON(uuiddir.Join(documentsDir, docID).Joinf("%s.json", v3)))
+
+	require.NoError(t, target.RestoreDocument(ctx, full, false))
+	for version, prev := range map[docdb.VersionTime]docdb.VersionTime{v1: v0, v2: v1, v3: v0} {
+		info, err := target.DocumentVersionInfo(ctx, docID, version)
+		require.NoError(t, err)
+		require.Equal(t, &prev, info.PrevVersion)
+	}
+}
+
+// TestRestoreDocumentSecondFirstVersion asserts that a merge never leaves two
+// versions without a predecessor, which storeconn refuses through its
+// one-genesis-per-document index.
+func TestRestoreDocumentSecondFirstVersion(t *testing.T) {
+	var (
+		ctx       = t.Context()
+		companyID = uu.IDFrom("3a4f1c2e-7b8d-4e9a-b1c2-d3e4f5a6b7c8")
+		docID     = uu.IDFrom("11111111-2222-4333-8444-555555555555")
+		userID    = uu.IDFrom("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+		v0        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.000")
+		v1        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.001")
+		v2        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.002")
+	)
+
+	for _, tc := range []struct {
+		name   string
+		source []docdb.VersionTime
+		dest   []docdb.VersionTime
+	}{
+		{"backup starts before the destination", []docdb.VersionTime{v0}, []docdb.VersionTime{v1}},
+		{"backup starts after the destination", []docdb.VersionTime{v1, v2}, []docdb.VersionTime{v0}},
+		{"both share a later version", []docdb.VersionTime{v0, v2}, []docdb.VersionTime{v1, v2}},
+		{"the destination's first version is in the backup", []docdb.VersionTime{v0, v1}, []docdb.VersionTime{v1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, backup := newTestDocVersions(t, companyID, docID, userID, tc.source...)
+			target, before := newTestDocVersions(t, companyID, docID, userID, tc.dest...)
+
+			err := target.RestoreDocument(ctx, backup, false)
+			require.ErrorIs(t, err, docdb.NewErrDocumentAlreadyExists(docID))
+
+			after, err := docdb.ReadHashedDocument(ctx, target, docID)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+		})
+	}
+
+	t.Run("a deleted first version can be restored", func(t *testing.T) {
+		// Its successor keeps naming it, so the destination has no version
+		// without a predecessor.
+		target, full := newTestDocVersions(t, companyID, docID, userID, v0, v1)
+		_, err := target.DeleteDocumentVersion(ctx, docID, v0)
+		require.NoError(t, err)
+		require.NoError(t, target.RestoreDocument(ctx, full, false))
+
+		restored, err := docdb.ReadHashedDocument(ctx, target, docID)
+		require.NoError(t, err)
+		require.Equal(t, full, restored)
+	})
+}
+
 // TestRestoreDocumentRollbackRestoresRelinkedSuccessor asserts that a failed
 // restore puts a relinked successor back the way it was before the call, not
 // the way an earlier version of the same call left it.

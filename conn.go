@@ -163,7 +163,19 @@ type Conn interface {
 	//     company of its latest version.
 	//   - For every version v in doc.Versions: if v is already stored with all
 	//     of its files it is kept as-is (no overwrite, no error); otherwise
-	//     what is missing is written.
+	//     what is missing is written, unless inserting it would break the
+	//     version chain:
+	//       - Returns wrapped ErrDocumentChanged if a missing version would
+	//         give a version a second successor (for example, merging v0→v1
+	//         into a destination that has v0→v2 without v2 in doc).
+	//       - Returns wrapped ErrDocumentAlreadyExists if doc's first version
+	//         is missing from a destination that already has a version without
+	//         a predecessor (a deleted first version can still be restored,
+	//         because its successor keeps naming it).
+	//     In both cases the document is left unchanged and retrying the same
+	//     merge returns the same error; pass recreate=true to replace the
+	//     destination with doc instead (losing versions that only the
+	//     destination has).
 	//   - Versions on disk that are not in doc.Versions are kept as-is.
 	//
 	// A version counts as already stored only if its file content is actually
@@ -174,11 +186,11 @@ type Conn interface {
 	// restore for a document that is missing file content.
 	//
 	// Each version is written as a single unit (file content + per-version
-	// metadata + company marker). On error mid-restore, partial state created
-	// during the call is rolled back; versions successfully written before
-	// the failing one stay written. Rolling back covers the file content this
-	// call wrote for a version whose metadata was already stored, which is not
-	// the call's to remove but whose files it uploaded all the same.
+	// metadata + company marker). On error mid-restore, every version this
+	// call created is rolled back while versions stored before the call stay.
+	// Rolling back also covers the file content this call wrote for a version
+	// whose metadata was already stored, which is not the call's to remove but
+	// whose files it uploaded all the same.
 	//
 	// Returns wrapped ErrNotImplemented if the implementation does not
 	// support restoration.
