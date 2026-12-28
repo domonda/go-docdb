@@ -2258,6 +2258,57 @@ func TestRestoreDocumentDestinationOnlySuccessor(t *testing.T) {
 	})
 }
 
+// TestRestoreDocumentSecondFirstVersion asserts that a merge never leaves two
+// versions without a predecessor, which storeconn refuses through its
+// one-genesis-per-document index.
+func TestRestoreDocumentSecondFirstVersion(t *testing.T) {
+	var (
+		ctx       = t.Context()
+		companyID = uu.IDFrom("3a4f1c2e-7b8d-4e9a-b1c2-d3e4f5a6b7c8")
+		docID     = uu.IDFrom("11111111-2222-4333-8444-555555555555")
+		userID    = uu.IDFrom("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+		v0        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.000")
+		v1        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.001")
+		v2        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.002")
+	)
+
+	for _, tc := range []struct {
+		name   string
+		source []docdb.VersionTime
+		dest   []docdb.VersionTime
+	}{
+		{"backup starts before the destination", []docdb.VersionTime{v0}, []docdb.VersionTime{v1}},
+		{"backup starts after the destination", []docdb.VersionTime{v1, v2}, []docdb.VersionTime{v0}},
+		{"both share a later version", []docdb.VersionTime{v0, v2}, []docdb.VersionTime{v1, v2}},
+		{"the destination's first version is in the backup", []docdb.VersionTime{v0, v1}, []docdb.VersionTime{v1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, backup := newTestDocVersions(t, companyID, docID, userID, tc.source...)
+			target, before := newTestDocVersions(t, companyID, docID, userID, tc.dest...)
+
+			err := target.RestoreDocument(ctx, backup, false)
+			require.ErrorIs(t, err, docdb.NewErrDocumentAlreadyExists(docID))
+
+			after, err := docdb.ReadHashedDocument(ctx, target, docID)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+		})
+	}
+
+	t.Run("a deleted first version can be restored", func(t *testing.T) {
+		// Its successor keeps naming it, so the destination has no version
+		// without a predecessor.
+		target, full := newTestDocVersions(t, companyID, docID, userID, v0, v1)
+		_, err := target.DeleteDocumentVersion(ctx, docID, v0)
+		require.NoError(t, err)
+		require.NoError(t, target.RestoreDocument(ctx, full, false))
+
+		restored, err := docdb.ReadHashedDocument(ctx, target, docID)
+		require.NoError(t, err)
+		require.Equal(t, full, restored)
+	})
+}
+
 // TestRestoreDocumentRollbackRestoresRelinkedSuccessor asserts that a failed
 // restore puts a relinked successor back the way it was before the call, not
 // the way an earlier version of the same call left it.

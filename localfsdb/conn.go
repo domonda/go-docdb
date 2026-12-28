@@ -499,10 +499,11 @@ func (c *Conn) DocumentVersions(ctx context.Context, docID uu.ID) (versions []do
 // with the number of version directories the enumeration could not account
 // for. See enumVersionDirs: a caller that reads versions can ignore skipped, a
 // caller that acts destructively on an empty result cannot.
-// If supplied, onLink sees each predecessor and its successor during the same
-// scan that checks the info files, in directory order.
-func (c *Conn) documentVersions(ctx context.Context, docID uu.ID, onLink func(prev, version docdb.VersionTime)) (versions []docdb.VersionTime, skipped int, err error) {
-	defer errs.WrapWithFuncParams(&err, ctx, docID)
+// If supplied, onVersion sees each version with its stored predecessor, nil for
+// a first version, during the same scan that checks the info files, in
+// directory order.
+func (c *Conn) documentVersions(ctx context.Context, docID uu.ID, onVersion func(version docdb.VersionTime, prev *docdb.VersionTime)) (versions []docdb.VersionTime, skipped int, err error) {
+	defer errs.WrapWithFuncParams(&err, ctx, docID, onVersion)
 
 	docDir := c.documentDir(docID)
 	if err = checkDir(docDir, docdb.NewErrDocumentNotFound(docID)); err != nil {
@@ -510,8 +511,8 @@ func (c *Conn) documentVersions(ctx context.Context, docID uu.ID, onLink func(pr
 	}
 	skipped, err = enumVersionDirs(ctx, docDir, docID, func(version docdb.VersionTime, _ fs.File, prev *docdb.VersionTime) {
 		versions = append(versions, version)
-		if onLink != nil && prev != nil {
-			onLink(*prev, version)
+		if onVersion != nil {
+			onVersion(version, prev)
 		}
 	})
 	if err != nil {
@@ -1507,6 +1508,7 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 		versionTimes        = doc.VersionTimes()
 		existingVersions    []docdb.VersionTime
 		blockedPredecessors map[int64]bool
+		hasFirstVersion     bool
 		prevVersion         *docdb.VersionTime
 		prevVersionDir      fs.File
 	)
@@ -1523,9 +1525,12 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 		backupVersions := versionTimeSet(versionTimes)
 		blockedPredecessors = make(map[int64]bool)
 		var skipped int
-		existingVersions, skipped, err = c.documentVersions(ctx, doc.ID, func(prev, version docdb.VersionTime) {
-			if !backupVersions[versionTimeKey(version)] {
-				blockedPredecessors[versionTimeKey(prev)] = true
+		existingVersions, skipped, err = c.documentVersions(ctx, doc.ID, func(version docdb.VersionTime, prev *docdb.VersionTime) {
+			switch {
+			case prev == nil:
+				hasFirstVersion = true
+			case !backupVersions[versionTimeKey(version)]:
+				blockedPredecessors[versionTimeKey(*prev)] = true
 			}
 		})
 		if err != nil {
@@ -1622,7 +1627,14 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 			prevVersionDir = docDir.Join(v.String())
 			continue
 		}
-		if prevVersion != nil && blockedPredecessors[versionTimeKey(*prevVersion)] {
+		switch {
+		case prevVersion == nil && hasFirstVersion:
+			// A document has one first version. storeconn refuses a second one
+			// with the same error, through its one-genesis-per-document index.
+			// The successor of a deleted first version still names it, so
+			// restoring that one is not refused here.
+			return docdb.NewErrDocumentAlreadyExists(doc.ID)
+		case prevVersion != nil && blockedPredecessors[versionTimeKey(*prevVersion)]:
 			return docdb.NewErrDocumentChanged(doc.ID, *prevVersion)
 		}
 
