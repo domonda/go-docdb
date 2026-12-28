@@ -404,6 +404,8 @@ type CreateDocumentVersionInput struct {
 
 `CreateDocumentVersion` never reads file content — `AddedFiles`/`ModifiedFiles` already carry the `FileInfo` (name, size, hash) the `DocumentStore` computed. `storeconn/pgstore` is the reference implementation.
 
+Deleting the first version leaves its successor pointing to it. If a merge restores that first version and then fails, [`pgstore` preserves the existing link during rollback](storeconn/README.md#restoredocument-rebuild-from-a-hasheddocument-backup). A custom `MetadataStore` that always relinks the successor on deletion can still change `VersionInfo.PrevVersion` in this case.
+
 A document's versions form a chain, so a version has at most one successor. An implementation must refuse a second version naming an already-used `PreviousVersion` with `ErrDocumentChanged` rather than storing it: that is the optimistic concurrency conflict between two `AddDocumentVersion` calls that read the same latest version, and the loser has to redo its work instead of writing a file set that never saw the winner's change. The two cannot be told apart by their version timestamps — a `CreateVersionFunc` stamps its version when it starts, so the writer that inserts second may hold either one. `pgstore` enforces this with the unique index `document_version_one_successor_per_version_idx` on `(document_id, prev_version)`. An already stored version must be reported as `ErrVersionAlreadyExists`, a duplicate genesis as `ErrDocumentAlreadyExists`, which is how `RestoreDocument` resumes a copy whose metadata was written but whose file content was not.
 
 ### Blob-only migration (versions-exist mode)

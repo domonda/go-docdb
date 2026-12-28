@@ -291,14 +291,22 @@ Four rules make that "nothing else" true:
   removed version alone references, and a version this call created can reference
   content it never wrote — files the `DocumentStore` already held, which is
   exactly why nothing was uploaded for it.
-- **A version stored before the call keeps the predecessor it named.**
-  `metadataStore.DeleteDocumentVersion` relinks the successor of the version it
-  removes, which undoes a relink the restore made. But the successor of a deleted
-  first version keeps naming it, so a stored version can have named a restored
-  one before the restore inserted it. `pgstore` records that in the transaction
-  that inserts the version, and the rollback's delete then does not relink it
-  (`internal/rollbackctx`). Another `MetadataStore` implementation does not see
-  the record and always relinks.
+- **`pgstore` preserves predecessor links that predate the merge.** Start
+  with `v1 → v4`, delete `v1`, then merge a backup containing only `v0`.
+  `v4` still names `v1` as its predecessor. A second merge of `v0 → v1 → v5`
+  inserts `v1` but fails because `v4` and `v5` would both follow `v1`.
+  An ordinary delete of `v1` would make `v4` point to `v0`. Rollback leaves
+  it pointing to `v1`.
+
+  When a merge inserts a version with a predecessor into a document that
+  already has versions, `pgstore` checks whether the insert relinked a
+  successor. If it did, rollback undoes that change. Otherwise, one indexed
+  query in the same transaction checks whether a successor already points
+  to the inserted version. If so, rollback skips relinking only versions
+  listed at the start of the merge. It still relinks a version another
+  writer appended in the meantime. The record travels in the context
+  ([`internal/rollbackctx`](internal/rollbackctx/rollbackctx.go)), so other
+  `MetadataStore` implementations keep their existing behavior.
 - **The content is deleted by name *and* hash**, through
   `DocumentHashFilesExist`'s mirror `DeleteDocumentHashFiles`. A hash does not
   identify one object: a document holding the same bytes under two names holds
