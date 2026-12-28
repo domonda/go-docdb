@@ -2203,6 +2203,61 @@ func TestRestoreDocumentRelinksSuccessorAcrossAdjacentMissingVersions(t *testing
 	require.NoError(t, restored.Validate())
 }
 
+func TestRestoreDocumentDestinationOnlySuccessor(t *testing.T) {
+	var (
+		ctx       = t.Context()
+		companyID = uu.IDFrom("3a4f1c2e-7b8d-4e9a-b1c2-d3e4f5a6b7c8")
+		docID     = uu.IDFrom("11111111-2222-4333-8444-555555555555")
+		userID    = uu.IDFrom("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+		v0        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.000")
+		v1        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.001")
+		v2        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.002")
+		v3        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.003")
+		v4        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.004")
+	)
+
+	for _, tc := range []struct {
+		name   string
+		source []docdb.VersionTime
+		dest   []docdb.VersionTime
+		base   docdb.VersionTime
+	}{
+		{"destination ends with its own successor", []docdb.VersionTime{v0, v1}, []docdb.VersionTime{v0, v2}, v0},
+		{"a later shared version follows the conflict", []docdb.VersionTime{v0, v2, v3}, []docdb.VersionTime{v0, v1, v3}, v0},
+		{"a conflict rolls back an earlier relink", []docdb.VersionTime{v0, v1, v2, v4}, []docdb.VersionTime{v0, v2, v3}, v2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, backup := newTestDocVersions(t, companyID, docID, userID, tc.source...)
+			target, before := newTestDocVersions(t, companyID, docID, userID, tc.dest...)
+
+			// Both histories continue from the same base. The destination's
+			// successor cannot be relinked because it is absent from the backup.
+			err := target.RestoreDocument(ctx, backup, false)
+			require.ErrorIs(t, err, docdb.NewErrDocumentChanged(docID, tc.base))
+
+			after, err := docdb.ReadHashedDocument(ctx, target, docID)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+			for i, version := range tc.dest[1:] {
+				info, err := target.DocumentVersionInfo(ctx, docID, version)
+				require.NoError(t, err)
+				require.Equal(t, &tc.dest[i], info.PrevVersion)
+			}
+		})
+	}
+
+	t.Run("a destination-only tail does not block filling an earlier gap", func(t *testing.T) {
+		_, full := newTestDocVersions(t, companyID, docID, userID, v0, v1, v2, v3)
+		target := localfsdb.NewTestConn(t)
+		require.NoError(t, target.RestoreDocument(ctx, withoutVersions(full, v1), false))
+		require.NoError(t, target.RestoreDocument(ctx, withoutVersions(full, v3), false))
+
+		restored, err := docdb.ReadHashedDocument(ctx, target, docID)
+		require.NoError(t, err)
+		require.Equal(t, full, restored)
+	})
+}
+
 // TestRestoreDocumentRollbackRestoresRelinkedSuccessor asserts that a failed
 // restore puts a relinked successor back the way it was before the call, not
 // the way an earlier version of the same call left it.

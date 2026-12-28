@@ -216,6 +216,8 @@ Every version is written with the company of *that* version (`HashedDocument.Ver
 
 A version filled back into the middle of an existing chain **takes back the successor** that `DeleteDocumentVersion` relinked onto its predecessor, the same way `storeconn` does through `CreateDocumentVersionInput.RelinkSuccessor`. Only a version of the backup is ever taken over, and only while it still chains off that same predecessor, so a version the destination has but the backup does not is kept as-is. The successor handed over is the backup's next version that the destination actually holds, not simply the next one in the backup: a destination missing a run of adjacent versions would otherwise name one that is not there and relink nothing, forking the chain.
 
+If a missing version would share its predecessor with a version found only on the destination, the merge returns `docdb.ErrDocumentChanged` and rolls back its changes. For example, restoring `v0 → v1` into `v0 → v2` cannot add `v1` without either forking the chain or moving `v2`, which the backup does not contain.
+
 After a merge, `company.id` is re-derived from the document's latest version **only when this call wrote the version that is now the latest one** — a merge that wrote nothing, or only versions below the latest one on disk, changed nothing about who owns the document, and re-deriving would undo a `SetDocumentCompanyID` move that was never committed as a version.
 
 If an error occurs, the version directories and info files created during the call are removed during cleanup, and a relinked successor's info file is restored to its original bytes — it is a version this call did not create and must not remove.

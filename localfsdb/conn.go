@@ -326,7 +326,7 @@ func (c *Conn) latestDocumentVersionInfo(ctx context.Context, docID uu.ID) (vers
 	}
 
 	var latestVersion docdb.VersionTime
-	skipped, err := enumVersionDirs(ctx, docDir, docID, func(version docdb.VersionTime, dir fs.File) {
+	skipped, err := enumVersionDirs(ctx, docDir, docID, func(version docdb.VersionTime, dir fs.File, _ *docdb.VersionTime) {
 		if version.Time.After(latestVersion.Time) {
 			latestVersion = version
 			versionDir = dir
@@ -479,7 +479,7 @@ func (c *Conn) DocumentVersions(ctx context.Context, docID uu.ID) (versions []do
 		return nil, err
 	}
 
-	versions, skipped, err := c.documentVersions(ctx, docID)
+	versions, skipped, err := c.documentVersions(ctx, docID, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -499,15 +499,20 @@ func (c *Conn) DocumentVersions(ctx context.Context, docID uu.ID) (versions []do
 // with the number of version directories the enumeration could not account
 // for. See enumVersionDirs: a caller that reads versions can ignore skipped, a
 // caller that acts destructively on an empty result cannot.
-func (c *Conn) documentVersions(ctx context.Context, docID uu.ID) (versions []docdb.VersionTime, skipped int, err error) {
+// If supplied, onLink sees each predecessor and its successor during the same
+// scan that checks the info files, in directory order.
+func (c *Conn) documentVersions(ctx context.Context, docID uu.ID, onLink func(prev, version docdb.VersionTime)) (versions []docdb.VersionTime, skipped int, err error) {
 	defer errs.WrapWithFuncParams(&err, ctx, docID)
 
 	docDir := c.documentDir(docID)
 	if err = checkDir(docDir, docdb.NewErrDocumentNotFound(docID)); err != nil {
 		return nil, 0, err
 	}
-	skipped, err = enumVersionDirs(ctx, docDir, docID, func(version docdb.VersionTime, dir fs.File) {
+	skipped, err = enumVersionDirs(ctx, docDir, docID, func(version docdb.VersionTime, _ fs.File, prev *docdb.VersionTime) {
 		versions = append(versions, version)
+		if onLink != nil && prev != nil {
+			onLink(*prev, version)
+		}
 	})
 	if err != nil {
 		return nil, 0, err
@@ -534,7 +539,7 @@ func (c *Conn) documentVersions(ctx context.Context, docID uu.ID) (versions []do
 // version of the document at all — an interrupted copy, a manual backup — and
 // counting it kept a document with no versions left alive forever, in a state
 // newVersionInfo rejects and only DeleteDocument could clear.
-func enumVersionDirs(ctx context.Context, docDir fs.File, docID uu.ID, callback func(version docdb.VersionTime, dir fs.File)) (skipped int, err error) {
+func enumVersionDirs(ctx context.Context, docDir fs.File, docID uu.ID, callback func(version docdb.VersionTime, dir fs.File, prev *docdb.VersionTime)) (skipped int, err error) {
 	err = docDir.ListDirInfo(ctx, func(dirInfo *fs.FileInfo) error {
 		if !dirInfo.IsDir || dirInfo.IsHidden {
 			return nil
@@ -567,7 +572,8 @@ func enumVersionDirs(ctx context.Context, docDir fs.File, docID uu.ID, callback 
 		// of stat'ing it, paid on every enumeration. The alternative is an
 		// enumeration that promises more than it checked.
 		infoFile := docDir.Join(version.String() + ".json")
-		if infoErr := checkVersionInfoFileDecodable(ctx, infoFile); infoErr != nil {
+		info, _, infoErr := readVersionInfoJSON(ctx, infoFile)
+		if infoErr != nil {
 			versionFiles, listErr := dirInfo.File.ListDirMax(ctx, 20)
 			if listErr != nil {
 				log.ErrorCtx(ctx, "Error listing document version directory").Err(listErr).Log()
@@ -583,27 +589,10 @@ func enumVersionDirs(ctx context.Context, docDir fs.File, docID uu.ID, callback 
 			skipped++
 			return nil
 		}
-		callback(version, dirInfo.File)
+		callback(version, dirInfo.File, info.PrevVersion)
 		return nil
 	})
 	return skipped, err
-}
-
-// checkVersionInfoFileDecodable reports why a version info JSON file cannot be
-// used, or nil when it decodes. It is the screen enumVersionDirs applies, so it
-// must answer the same question the later read asks: whether readAndFixVersionInfoJSON
-// would succeed.
-//
-// Decoding here never rewrites a legacy-format file the way
-// readAndFixVersionInfoJSON does with writeFixedVersion. Enumerating a document
-// must not write to it, and the rewrite still happens on the read that follows.
-func checkVersionInfoFileDecodable(ctx context.Context, file fs.File) error {
-	data, err := file.ReadAll(ctx)
-	if err != nil {
-		return err
-	}
-	_, _, err = unmarshalVersionInfoJSON(data)
-	return err
 }
 
 func (c *Conn) documentVersionInfo(ctx context.Context, docID uu.ID, version docdb.VersionTime) (versionInfo *docdb.VersionInfo, docDir fs.File, err error) {
@@ -907,7 +896,7 @@ func (c *Conn) DeleteDocumentVersion(ctx context.Context, docID uu.ID, version d
 		err = errors.Join(err, relinkSuccessorsOfDeletedVersion(ctx, docDir, docID, version, *deletedPrevVersion))
 	}
 
-	leftVersions, skipped, lErr := c.documentVersions(ctx, docID)
+	leftVersions, skipped, lErr := c.documentVersions(ctx, docID, nil)
 	err = errors.Join(err, lErr)
 	// An empty result is only permission to delete the document when the
 	// enumeration actually established that nothing is left. It does not when
@@ -1515,9 +1504,11 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 	}
 
 	var (
-		existingVersions []docdb.VersionTime
-		prevVersion      *docdb.VersionTime
-		prevVersionDir   fs.File
+		versionTimes        = doc.VersionTimes()
+		existingVersions    []docdb.VersionTime
+		blockedPredecessors map[int64]bool
+		prevVersion         *docdb.VersionTime
+		prevVersionDir      fs.File
 	)
 
 	if docExisted {
@@ -1525,8 +1516,18 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 		if err != nil {
 			return err
 		}
+		// Only successors in the backup may be relinked. A destination-only
+		// successor keeps its predecessor, so adding another version after
+		// that predecessor would fork the chain. Use the stored links, since
+		// the order of the timestamps alone cannot tell us who follows whom.
+		backupVersions := versionTimeSet(versionTimes)
+		blockedPredecessors = make(map[int64]bool)
 		var skipped int
-		existingVersions, skipped, err = c.documentVersions(ctx, doc.ID)
+		existingVersions, skipped, err = c.documentVersions(ctx, doc.ID, func(prev, version docdb.VersionTime) {
+			if !backupVersions[versionTimeKey(version)] {
+				blockedPredecessors[versionTimeKey(prev)] = true
+			}
+		})
 		if err != nil {
 			return err
 		}
@@ -1614,13 +1615,15 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 	// company marker has to be re-derived at the end.
 	var latestWritten *docdb.VersionTime
 
-	versionTimes := doc.VersionTimes()
 	existingVersionSet := versionTimeSet(existingVersions)
 	for i, v := range versionTimes {
 		if !recreate && existingVersionSet[versionTimeKey(v)] {
 			prevVersion = &v
 			prevVersionDir = docDir.Join(v.String())
 			continue
+		}
+		if prevVersion != nil && blockedPredecessors[versionTimeKey(*prevVersion)] {
+			return docdb.NewErrDocumentChanged(doc.ID, *prevVersion)
 		}
 
 		versionDir := docDir.Join(v.String())
@@ -1819,7 +1822,7 @@ func relinkSuccessorsOfDeletedVersion(ctx context.Context, docDir fs.File, docID
 	var versions []docdb.VersionTime
 	// A version whose info file could not be read names no successor to relink
 	// and is skipped here as it is everywhere else, so the count is discarded.
-	_, err = enumVersionDirs(ctx, docDir, docID, func(version docdb.VersionTime, _ fs.File) {
+	_, err = enumVersionDirs(ctx, docDir, docID, func(version docdb.VersionTime, _ fs.File, _ *docdb.VersionTime) {
 		versions = append(versions, version)
 	})
 	if err != nil {
@@ -1874,16 +1877,22 @@ func versionTimeSet(versions []docdb.VersionTime) map[int64]bool {
 	return set
 }
 
+// readVersionInfoJSON decodes the info file without rewriting legacy data.
+// Enumeration needs the predecessor but must leave the file untouched.
+func readVersionInfoJSON(ctx context.Context, file fs.File) (versionInfo *docdb.VersionInfo, legacyFormat bool, err error) {
+	data, err := file.ReadAll(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	return unmarshalVersionInfoJSON(data)
+}
+
 // readAndFixVersionInfoJSON reads a VersionInfo from a JSON file.
 // It handles a legacy format where ModifiedFiles was misspelled as "ModidfiedFiles".
 // If writeFixedVersion is true and the legacy field is found, the file is rewritten
 // with the corrected field name.
 func readAndFixVersionInfoJSON(ctx context.Context, file fs.File, writeFixedVersion bool) (versionInfo *docdb.VersionInfo, err error) {
-	data, err := file.ReadAll(ctx)
-	if err != nil {
-		return nil, err
-	}
-	versionInfo, legacyFormat, err := unmarshalVersionInfoJSON(data)
+	versionInfo, legacyFormat, err := readVersionInfoJSON(ctx, file)
 	if err != nil {
 		return nil, err
 	}
