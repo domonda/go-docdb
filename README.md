@@ -244,9 +244,9 @@ Documents with no file changes are silently skipped. Returns `ErrNoChanges` only
 | `ErrDocumentNotFound`        | No document with the given ID; also matches `os.ErrNotExist`, `sql.ErrNoRows`, `errs.ErrNotFound`. Only a document that is genuinely absent: a store that could not be read propagates the underlying error instead |
 | `ErrDocumentFileNotFound`    | File not found in the version                      |
 | `ErrDocumentVersionNotFound` | Version not found for the document                 |
-| `ErrDocumentAlreadyExists`   | `CreateDocument` called for an existing document ID |
+| `ErrDocumentAlreadyExists`   | `CreateDocument` called for an existing document ID, or a `RestoreDocument` merge (`recreate=false`) whose missing first version would add a second version without a predecessor (retrying returns the same error; use `recreate=true` to replace) |
 | `ErrVersionAlreadyExists`    | Version timestamp already in use                   |
-| `ErrDocumentChanged`         | Optimistic concurrency conflict: another writer already appended to the version this call read as the latest one. Redo the work from the new latest version |
+| `ErrDocumentChanged`         | Another version already names the same predecessor: on `AddDocumentVersion`, an optimistic concurrency conflict where you can redo the work from the new latest version; on a `RestoreDocument` merge (`recreate=false`), a missing version would fork the chain (retrying does not help; use `recreate=true` to replace) |
 | `ErrPathConflict`            | Filesystem path conflict in `localfsdb`            |
 
 Use `errs.Has[ErrDocumentNotFound](err)` (from `github.com/domonda/go-errs`) to test for a specific error type.
@@ -325,7 +325,7 @@ companyID := backup.VersionCompanyID(versionTime)
 `recreate` controls how an existing document on the target conn is handled:
 
 - `recreate=true` — replace: if the document already exists it is deleted first, then recreated entirely from the backup. The on-disk `CompanyID` after the call equals `backup.CompanyID`.
-- `recreate=false` — additive merge: the document is created if missing; otherwise a backup version is kept as-is only when it is already stored **with all of its files**, and anything missing is written. An implementation split into a metadata and a file store must not decide this from the metadata alone — existing version metadata does not prove the files were ever written. Versions on the target that the backup does not have are kept as-is.
+- `recreate=false` — additive merge: the document is created if missing; otherwise a backup version is kept as-is only when it is already stored **with all of its files**, and missing versions or files are written unless inserting them would break the version chain. A merge that would give any version a second successor returns `ErrDocumentChanged`, and one whose missing first version would add a second version without a predecessor returns `ErrDocumentAlreadyExists`, leaving the document unchanged (retrying returns the same error; use `recreate=true` to replace, which loses versions only the target has). An implementation split into a metadata and a file store must not decide this from the metadata alone — existing version metadata does not prove the files were ever written. Versions on the target that the backup does not have are kept as-is.
 
 The company check for `recreate=false` is `docdb.CheckRestoreCompanyID(doc, destVersions, destCompanyID)`, which every implementation calls instead of repeating it. It compares the target's current company against the company the backup names *for the target's own latest version*, and against `backup.CompanyID` only when the backup does not have that version. Comparing the two current companies instead would refuse a backup whose newer versions move the document — which is the restore of a move — while accepting one that renames the company of versions the target already has. On mismatch the call fails without changing anything.
 

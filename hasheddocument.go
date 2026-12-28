@@ -366,20 +366,27 @@ func ReadHashedDocument(ctx context.Context, conn Conn, docID uu.ID) (doc *Hashe
 //     the sync is retried.
 //   - recreate=false (additive merge): the document is created on destConn
 //     if missing, otherwise versions already present there with all of their
-//     file content are kept as-is and everything else is written — including
-//     the missing files of a version whose metadata destConn already has, so
-//     an interrupted sync is resumed rather than mistaken for a finished one.
-//     If the document exists, its CompanyID on destConn must equal the one
-//     srcConn names for the latest version destConn has, otherwise the call
-//     fails without changing anything (see CheckRestoreCompanyID).
+//     file content are kept as-is and missing versions or files are written —
+//     including the missing files of a version whose metadata destConn already
+//     has, so an interrupted sync is resumed rather than mistaken for a
+//     finished one. If the document exists, its CompanyID on destConn must
+//     equal the one srcConn names for the latest version destConn has,
+//     otherwise the call fails without changing anything (see
+//     CheckRestoreCompanyID). A merge that would break the version chain on
+//     destConn is refused without changing the document (see
+//     Conn.RestoreDocument): retrying the same merge returns the same error,
+//     and recreate=true replaces destConn with srcConn instead (losing
+//     versions that only destConn has).
 //
 // Every version is written with the company it was committed with, so a
 // document moved between companies keeps its move history, and the CompanyID on
 // destConn after the call is the one of the latest version it holds.
 //
 // Returns wrapped ErrDocumentNotFound if the document does not exist on
-// srcConn, and wrapped ErrNotImplemented if destConn does not support
-// restoration.
+// srcConn, wrapped ErrNotImplemented if destConn does not support restoration,
+// and with recreate=false wrapped ErrDocumentChanged or
+// ErrDocumentAlreadyExists if merging would fork the version chain or add a
+// second version without a predecessor on destConn.
 func SyncDocument(ctx context.Context, srcConn, destConn Conn, docID uu.ID, recreate bool) (err error) {
 	defer errs.WrapWithFuncParams(&err, ctx, srcConn, destConn, docID, recreate)
 

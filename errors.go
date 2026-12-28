@@ -103,7 +103,11 @@ func (e ErrDocumentVersionNotFound) Version() VersionTime { return e.version }
 // ErrDocumentAlreadyExists
 
 // ErrDocumentAlreadyExists is returned by CreateDocument when a document
-// with the given ID already exists.
+// with the given ID already exists, and by Conn.RestoreDocument with
+// recreate=false when the backup's first version is missing from a destination
+// that already has a version without a predecessor. For a refused merge,
+// retrying returns the same error; pass recreate=true to replace the
+// destination instead.
 type ErrDocumentAlreadyExists struct {
 	docID uu.ID
 }
@@ -197,8 +201,13 @@ func (e ErrPathConflict) ModTime() time.Time   { return e.modTime }
 ///////////////////////////////////////////////////////////////////////////////
 // ErrDocumentChanged
 
-// ErrDocumentChanged indicates an optimistic concurrency conflict:
-// the document has been modified since the version that was used as a base.
+// ErrDocumentChanged is returned when inserting a version would give a version
+// a second successor. On AddDocumentVersion this is an optimistic concurrency
+// conflict — another writer already appended to the base version, and the
+// caller can redo its work from the new latest version. On Conn.RestoreDocument
+// with recreate=false it means a missing version of the backup conflicts with
+// the stored chain: retrying the same merge returns the same error, and
+// recreate=true replaces the destination instead.
 type ErrDocumentChanged struct {
 	docID       uu.ID
 	baseVersion VersionTime

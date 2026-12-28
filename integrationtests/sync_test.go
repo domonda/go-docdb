@@ -485,9 +485,9 @@ func createSyncTestDocVersions(t *testing.T, ctx context.Context, conn docdb.Con
 // version to the next: relinking only the version that follows in the backup
 // names one the destination does not have yet, which relinks nothing and leaves
 // two versions naming the same predecessor. Run for every combination of the
-// two implementations, because they detect that fork in opposite ways —
-// pgstore has a unique index that refuses the second version naming an
-// already-used predecessor, localfsdb has nothing that would notice.
+// two implementations, because they refuse that fork in different ways —
+// pgstore through its unique index on (document_id, prev_version), localfsdb
+// by checking the stored predecessor links before writing.
 func TestSyncDocumentRefillsMissingMiddleVersions(t *testing.T) {
 	for src, dst := range backendPairs(true) {
 		t.Run(src.name+"->"+dst.name, func(t *testing.T) {
