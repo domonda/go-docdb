@@ -5,6 +5,15 @@ All notable changes to `github.com/domonda/go-docdb` are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.2.1] - 2026-12-28
+
+### Fixed
+- **`localfsdb.RestoreDocument` with `recreate=false` no longer silently forks a document's version chain or creates a second first version.** Merging a backup into a `localfsdb` document whose stored chain conflicted with a missing version of the backup previously reported success and left a broken chain, while `storeconn` refused the same merge through its Postgres unique indexes. `localfsdb` now checks the stored predecessor links for all missing versions before writing anything and returns the same errors as `storeconn`, leaving the document untouched:
+  - `docdb.ErrDocumentChanged` when inserting a missing version would give any version a second successor (for example, merging `v0 → v1` into a destination holding `v0 → v2` without `v2` in the backup; after a deleted first version and an unconnected merge, versions present in the backup can conflict too).
+  - `docdb.ErrDocumentAlreadyExists` when the backup's first version is missing from a destination that already has a version without a predecessor (for example, merging `v0 → v1` into a destination created with `v1` as its first version; a first version removed with `DeleteDocumentVersion` can still be restored because its successor keeps naming it).
+
+  `SyncDocument` and `SyncAllCompanyDocuments` with `recreate=false` go through `RestoreDocument`, so merges and syncs into `localfsdb` that used to succeed can now return one of these errors. Retrying the same merge returns the same error; pass `recreate=true` to replace the destination with the backup instead (losing versions that only the destination has). A fork already stored by an earlier release does not block a restore that does not add to it. This removes the known limitation listed under v1.1.0 ([#14](https://github.com/domonda/go-docdb/issues/14)).
+
 ## [v1.2.0] - 2026-12-07
 
 ### Changed
@@ -377,6 +386,7 @@ Initial release.
 - `ProxyConn` and `DeprecatedConn` (holding deprecated check-out/in methods).
 - `VersionInfo` with `CompanyID`, `LatestDocumentVersionInfo`, and `VersionTime.SetNull`.
 
+[v1.2.1]: https://github.com/domonda/go-docdb/releases/tag/v1.2.1
 [v1.1.7]: https://github.com/domonda/go-docdb/releases/tag/v1.1.7
 [v1.1.6]: https://github.com/domonda/go-docdb/releases/tag/v1.1.6
 [v1.1.5]: https://github.com/domonda/go-docdb/releases/tag/v1.1.5
