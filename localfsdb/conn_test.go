@@ -2313,6 +2313,40 @@ func TestRestoreDocumentForkAfterDeletedFirstVersion(t *testing.T) {
 	}
 }
 
+// TestRestoreDocumentIntoStoredFork asserts that a fork left behind by a release
+// that did not refuse it yet does not keep a version from being restored, as
+// long as the restore does not add to the fork.
+func TestRestoreDocumentIntoStoredFork(t *testing.T) {
+	var (
+		ctx       = t.Context()
+		companyID = uu.IDFrom("3a4f1c2e-7b8d-4e9a-b1c2-d3e4f5a6b7c8")
+		docID     = uu.IDFrom("11111111-2222-4333-8444-555555555555")
+		userID    = uu.IDFrom("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+		v0        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.000")
+		v1        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.001")
+		v2        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.002")
+		v3        = docdb.MustVersionTimeFromString("2024-01-01_00-00-00.003")
+	)
+	_, full := newTestDocVersions(t, companyID, docID, userID, v0, v1, v2, v3)
+	target, documentsDir, _ := newTestConnDirs(t)
+	require.NoError(t, target.RestoreDocument(ctx, full, false))
+	_, err := target.DeleteDocumentVersion(ctx, docID, v1)
+	require.NoError(t, err)
+
+	// Make v3 name v0, which v2 names too.
+	info, err := target.DocumentVersionInfo(ctx, docID, v3)
+	require.NoError(t, err)
+	info.PrevVersion = &v0
+	require.NoError(t, info.WriteJSON(uuiddir.Join(documentsDir, docID).Joinf("%s.json", v3)))
+
+	require.NoError(t, target.RestoreDocument(ctx, full, false))
+	for version, prev := range map[docdb.VersionTime]docdb.VersionTime{v1: v0, v2: v1, v3: v0} {
+		info, err := target.DocumentVersionInfo(ctx, docID, version)
+		require.NoError(t, err)
+		require.Equal(t, &prev, info.PrevVersion)
+	}
+}
+
 // TestRestoreDocumentSecondFirstVersion asserts that a merge never leaves two
 // versions without a predecessor, which storeconn refuses through its
 // one-genesis-per-document index.

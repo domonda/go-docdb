@@ -1505,9 +1505,11 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 	}
 
 	var (
-		versionTimes     = doc.VersionTimes()
-		existingVersions []docdb.VersionTime
-		chain            = newVersionChain()
+		versionTimes       = doc.VersionTimes()
+		existingVersionSet map[int64]bool
+		// relinkSuccessors holds the stored version to relink for the versions
+		// of the backup that take one over, by versionTimeKey.
+		relinkSuccessors map[int64]docdb.VersionTime
 		prevVersion      *docdb.VersionTime
 		prevVersionDir   fs.File
 	)
@@ -1519,8 +1521,8 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 		}
 		// The stored links are read, since the order of the timestamps alone
 		// cannot tell which version follows which.
-		var skipped int
-		existingVersions, skipped, err = c.documentVersions(ctx, doc.ID, chain.add)
+		chain := newVersionChain()
+		existingVersions, skipped, err := c.documentVersions(ctx, doc.ID, chain.add)
 		if err != nil {
 			return err
 		}
@@ -1544,6 +1546,13 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 		// newer versions move the document to another company restores that
 		// move instead of being refused as a mismatch.
 		err = docdb.CheckRestoreCompanyID(doc, existingVersions, currCompanyID)
+		if err != nil {
+			return err
+		}
+		// Checked for all versions before the first one is written, so a merge
+		// that is refused has not touched the document.
+		existingVersionSet = versionTimeSet(existingVersions)
+		relinkSuccessors, err = chain.insertMissing(doc.ID, versionTimes, existingVersionSet)
 		if err != nil {
 			return err
 		}
@@ -1608,45 +1617,11 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 	// company marker has to be re-derived at the end.
 	var latestWritten *docdb.VersionTime
 
-	existingVersionSet := versionTimeSet(existingVersions)
-	for i, v := range versionTimes {
-		if !recreate && existingVersionSet[versionTimeKey(v)] {
+	for _, v := range versionTimes {
+		if existingVersionSet[versionTimeKey(v)] {
 			prevVersion = &v
 			prevVersionDir = docDir.Join(v.String())
 			continue
-		}
-
-		// A version written back into the middle of an existing chain has to
-		// take back the successor that DeleteDocumentVersion relinked to this
-		// version's own predecessor when it was removed. Only a version of the
-		// backup is ever taken over, and only while it still chains off that
-		// same predecessor, which is the rule storeconn restores by (see
-		// storeconn.CreateDocumentVersionInput.RelinkSuccessor): no property of
-		// a stored version identifies it as this one's successor, and a version
-		// the destination has but the backup does not is kept as-is rather than
-		// adopted.
-		//
-		// The successor to take back is the backup's next version that the
-		// destination actually holds, not simply the next one in the backup.
-		// Two adjacent missing versions otherwise name one that is not there
-		// yet: nothing is relinked, and the version that does chain off the
-		// predecessor stays on it — restoring v1 and v2 into a destination
-		// holding v0 and v3 of v0→v1→v2→v3 named the absent v2 while filling
-		// v1 in, left v3 on v0 and forked the chain. Scanning forward relinks
-		// v3 onto v1 and then onto v2 as each of them is filled in, the same
-		// way storeconn's merge-restore does.
-		var successor *docdb.VersionTime
-		if !recreate {
-			for j := i + 1; j < len(versionTimes); j++ {
-				if existingVersionSet[versionTimeKey(versionTimes[j])] {
-					successor = &versionTimes[j]
-					break
-				}
-			}
-		}
-		relinkSuccessor, insertErr := chain.insert(doc.ID, v, prevVersion, successor)
-		if insertErr != nil {
-			return insertErr
 		}
 
 		versionDir := docDir.Join(v.String())
@@ -1687,9 +1662,9 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 		}
 		createdInfoFiles = append(createdInfoFiles, infoFile)
 
-		if relinkSuccessor {
+		if successor, ok := relinkSuccessors[versionTimeKey(v)]; ok {
 			var relinked *relinkedInfoFile
-			relinked, err = relinkSuccessorInfoFile(ctx, docDir, doc.ID, *successor, prevVersion, v)
+			relinked, err = relinkSuccessorInfoFile(ctx, docDir, doc.ID, successor, prevVersion, v)
 			if err != nil {
 				return err
 			}
@@ -1741,8 +1716,8 @@ func (c *Conn) RestoreDocument(ctx context.Context, doc *docdb.HashedDocument, r
 
 // versionChain holds the predecessor that every version of a document names,
 // keyed by versionTimeKey. RestoreDocument uses it to refuse a version that
-// would break the chain before writing it, which storeconn leaves to the unique
-// indexes of its database.
+// would break the chain before writing anything, which storeconn leaves to the
+// unique indexes of its database.
 type versionChain struct {
 	predecessors map[int64]int64
 	successors   map[int64]int // number of versions naming the key as predecessor
@@ -1766,17 +1741,72 @@ func (c *versionChain) add(version docdb.VersionTime, prev *docdb.VersionTime) {
 	c.successors[versionTimeKey(*prev)]++
 }
 
+// insertMissing inserts every version of a backup that is not stored after the
+// version before it in the backup. versions are all versions of the backup in
+// ascending order. It returns the stored version that has to be relinked to an
+// inserted one, by the versionTimeKey of the inserted version, or the error of
+// insert for the first version that would break the chain.
+//
+// A version written back into the middle of an existing chain has to
+// take back the successor that DeleteDocumentVersion relinked to this
+// version's own predecessor when it was removed. Only a version of the
+// backup is ever taken over, and only while it still chains off that
+// same predecessor, which is the rule storeconn restores by (see
+// storeconn.CreateDocumentVersionInput.RelinkSuccessor): no property of
+// a stored version identifies it as this one's successor, and a version
+// the destination has but the backup does not is kept as-is rather than
+// adopted.
+//
+// The successor to take back is the backup's next version that the
+// destination actually holds, not simply the next one in the backup.
+// Two adjacent missing versions otherwise name one that is not there
+// yet: nothing is relinked, and the version that does chain off the
+// predecessor stays on it — restoring v1 and v2 into a destination
+// holding v0 and v3 of v0→v1→v2→v3 named the absent v2 while filling
+// v1 in, left v3 on v0 and forked the chain. Scanning forward relinks
+// v3 onto v1 and then onto v2 as each of them is filled in, the same
+// way storeconn's merge-restore does.
+func (c *versionChain) insertMissing(docID uu.ID, versions []docdb.VersionTime, stored map[int64]bool) (relinkSuccessors map[int64]docdb.VersionTime, err error) {
+	relinkSuccessors = make(map[int64]docdb.VersionTime)
+	for i, version := range versions {
+		if stored[versionTimeKey(version)] {
+			continue
+		}
+		var prev, successor *docdb.VersionTime
+		if i > 0 {
+			prev = &versions[i-1]
+		}
+		for j := i + 1; j < len(versions); j++ {
+			if stored[versionTimeKey(versions[j])] {
+				successor = &versions[j]
+				break
+			}
+		}
+		relink, err := c.insert(docID, version, prev, successor)
+		if err != nil {
+			return nil, err
+		}
+		if relink {
+			relinkSuccessors[versionTimeKey(version)] = *successor
+		}
+	}
+	return relinkSuccessors, nil
+}
+
 // insert adds version after prev and reports whether successor has to be
 // relinked from prev to version, which is the case if it names prev. successor
 // is the only version that may move, nil if there is none.
 //
-// It returns the errors storeconn returns, and changes nothing, if the document
-// would then have
+// It returns the errors storeconn returns, and changes nothing, if this would
+// add
 //   - a second version without a predecessor: ErrDocumentAlreadyExists.
-//   - a second version naming prev or, after the relink, naming version:
+//   - another version naming prev, or by the relink another one naming version:
 //     ErrDocumentChanged. A version can be named before it is inserted, because
 //     the successor of a deleted first version keeps naming it. That alone is
 //     no conflict: inserting the deleted version again completes the chain.
+//
+// A fork that is already stored, which earlier releases could leave behind, is
+// not refused as long as the insert does not add to it.
 func (c *versionChain) insert(docID uu.ID, version docdb.VersionTime, prev, successor *docdb.VersionTime) (relinkSuccessor bool, err error) {
 	if prev == nil {
 		if c.hasFirst {
@@ -1787,22 +1817,20 @@ func (c *versionChain) insert(docID uu.ID, version docdb.VersionTime, prev, succ
 	}
 
 	versionKey, prevKey := versionTimeKey(version), versionTimeKey(*prev)
-	otherSuccessors := c.successors[prevKey]
 	if successor != nil {
-		var successorPrevKey int64
-		successorPrevKey, relinkSuccessor = c.predecessors[versionTimeKey(*successor)]
-		relinkSuccessor = relinkSuccessor && successorPrevKey == prevKey
+		successorPrevKey, hasPrev := c.predecessors[versionTimeKey(*successor)]
+		relinkSuccessor = hasPrev && successorPrevKey == prevKey
 	}
 	if relinkSuccessor {
-		otherSuccessors--
-	}
-	if otherSuccessors > 0 || relinkSuccessor && c.successors[versionKey] > 0 {
-		return false, docdb.NewErrDocumentChanged(docID, *prev)
-	}
-
-	if relinkSuccessor {
+		// version takes the place of successor after prev, so only version
+		// gets one more successor.
+		if c.successors[versionKey] > 0 {
+			return false, docdb.NewErrDocumentChanged(docID, *prev)
+		}
 		c.successors[prevKey]--
 		c.add(*successor, &version)
+	} else if c.successors[prevKey] > 0 {
+		return false, docdb.NewErrDocumentChanged(docID, *prev)
 	}
 	c.add(version, prev)
 	return relinkSuccessor, nil
