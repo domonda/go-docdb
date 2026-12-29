@@ -336,6 +336,12 @@ The metadata store is the authority on which hashes are safe to delete:
 remaining version references. Only those blobs are deleted, so shared content
 survives.
 
+In `pgstore`, `DeleteDocumentVersion` removes the version and relinks its
+successor in one transaction, using a savepoint if the caller already has a
+transaction. If relinking fails or is interrupted, the version stays in place.
+This applies to ordinary deletes and to rollback during a restore. Blob
+deletion happens separately.
+
 `DeleteDocumentHashes` matches on the hash alone and therefore removes every
 file with that content, whatever its name — which is what removing a version's
 content needs. `DeleteDocumentHashFiles` matches `Name` and `Hash` together, for
@@ -448,6 +454,20 @@ predecessor and sorts later would capture exactly the concurrent append that has
 to be refused, and version timestamps do not order the inserts either — a
 `CreateVersionFunc` stamps its version when it starts, so a slower writer can
 hold the earlier timestamp.
+
+For `pgstore`, avoid overlapping restores and other writes to the same document.
+The [transaction for a single deletion](#deletion) does not cover the whole
+restore. Overlapping writes can still change predecessor links or leave versions
+with missing files. In particular, rollback identifies versions by their
+millisecond timestamps. If another writer replaces a successor with a different
+version at the same timestamp, rollback can preserve the old link on the
+replacement.
+
+`DeleteDocumentVersion` holds the deleted row's lock until it relinks the
+successor. If `DeleteDocument` or `SetDocumentCompanyID` runs on the same
+document at the same time, Postgres can detect a deadlock and roll back one
+of the calls. If that call was part of a restore's rollback, the version the
+restore inserted stays stored.
 
 ## Read-only wrapping
 
