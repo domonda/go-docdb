@@ -284,13 +284,29 @@ added/modified/removed, and passes the version's authoritative full file set as
 otherwise it removes the versions created during the call (newest first) and the
 file content this call uploaded, and nothing else.
 
-Three rules make that "nothing else" true:
+Four rules make that "nothing else" true:
 
 - **The versions go through `metadataStore.DeleteDocumentVersion`, not
   `conn.DeleteDocumentVersion`.** The composite one also deletes the hashes the
   removed version alone references, and a version this call created can reference
   content it never wrote — files the `DocumentStore` already held, which is
   exactly why nothing was uploaded for it.
+- **`pgstore` preserves predecessor links that predate the merge.** Start
+  with `v1 → v4`, delete `v1`, then merge a backup containing only `v0`.
+  `v4` still names `v1` as its predecessor. A second merge of `v0 → v1 → v5`
+  inserts `v1` but fails because `v4` and `v5` would both follow `v1`.
+  An ordinary delete of `v1` would make `v4` point to `v0`. Rollback leaves
+  it pointing to `v1`.
+
+  When a merge inserts a version with a predecessor into a document that
+  already has versions, `pgstore` checks whether the insert relinked a
+  successor. If it did, rollback undoes that change. Otherwise, one indexed
+  query in the same transaction checks whether a successor already points
+  to the inserted version. If so, rollback skips relinking only versions
+  listed at the start of the merge. It still relinks a version another
+  writer appended in the meantime. The record travels in the context
+  ([`internal/rollbackctx`](internal/rollbackctx/rollbackctx.go)), so other
+  `MetadataStore` implementations keep their existing behavior.
 - **The content is deleted by name *and* hash**, through
   `DocumentHashFilesExist`'s mirror `DeleteDocumentHashFiles`. A hash does not
   identify one object: a document holding the same bytes under two names holds
@@ -319,6 +335,12 @@ The metadata store is the authority on which hashes are safe to delete:
 `DeleteDocumentVersion` removes the version row and returns the hashes that no
 remaining version references. Only those blobs are deleted, so shared content
 survives.
+
+In `pgstore`, `DeleteDocumentVersion` removes the version and relinks its
+successor in one transaction, using a savepoint if the caller already has a
+transaction. If relinking fails or is interrupted, the version stays in place.
+This applies to ordinary deletes and to rollback during a restore. Blob
+deletion happens separately.
 
 `DeleteDocumentHashes` matches on the hash alone and therefore removes every
 file with that content, whatever its name — which is what removing a version's
@@ -432,6 +454,31 @@ predecessor and sorts later would capture exactly the concurrent append that has
 to be refused, and version timestamps do not order the inserts either — a
 `CreateVersionFunc` stamps its version when it starts, so a slower writer can
 hold the earlier timestamp.
+
+For `pgstore`, avoid overlapping restores and other writes to the same document.
+The [transaction for a single deletion](#deletion) does not cover the whole
+restore. Overlapping writes can still change predecessor links or leave versions
+with missing files. In particular, rollback identifies versions by their
+millisecond timestamps. If another writer replaces a successor with a different
+version at the same timestamp, rollback can preserve the old link on the
+replacement.
+
+The rollback deletes by timestamp too. If another writer replaces a version
+that the restore inserted with a different one at the same timestamp, the
+rollback can delete the replacement.
+
+`DeleteDocument`, `DeleteDocumentVersion` and `SetDocumentCompanyID` lock all
+stored versions of the document in version order first, so these calls wait for
+each other. Two cases can still deadlock, and Postgres then rolls back one of the
+calls:
+
+- `RestoreDocument` runs in a transaction of the caller and fails while another
+  writer changes the same document.
+- A deleted first version is restored while two other writers change the document.
+
+If the call that Postgres rolls back was part of a restore's rollback, the
+version the restore inserted stays stored, possibly without its files. Roll back
+your own transaction if `RestoreDocument` returns an error in it.
 
 ## Read-only wrapping
 

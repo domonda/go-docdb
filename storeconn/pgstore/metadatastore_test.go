@@ -3,9 +3,11 @@ package pgstore_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"maps"
 	"os"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"unger.software/go-fs"
 
 	"github.com/domonda/go-errs"
+	"github.com/domonda/go-sqldb"
 	"github.com/domonda/go-sqldb/db"
 	"github.com/domonda/go-types/uu"
 
@@ -1088,8 +1091,8 @@ func TestCompanyIDs(t *testing.T) {
 
 	// Unlike the subtests around it this one cannot be narrowed to its own
 	// data: nil rather than an empty slice is precisely what an empty store
-	// answers, so it asserts on the whole store and holds only as long as no
-	// test commits a document version outside its rolled-back transaction.
+	// answers, so it asserts on the whole store and holds only as long as every
+	// test that commits a document version is not parallel and deletes it again.
 	t.Run("Returns nil if no documents", func(t *testing.T) {
 		// given
 		t.Parallel()
@@ -1949,4 +1952,220 @@ func TestCreateDocumentVersionRelinksOnlyTheNamedSuccessor(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []docdb.VersionTime{genesis, successor, orphan}, versions)
 	})
+}
+
+// createTestVersions creates a document with the passed versions, each following
+// the one before it. The rows are stored so that a statement without an order
+// reaches the last version before the one inserted last.
+func createTestVersions(t *testing.T, ctx context.Context, versions ...docdb.VersionTime) (docID uu.ID) {
+	t.Helper()
+	docID = uu.IDv7()
+	companyID, userID := uu.IDv7(), uu.IDv7()
+	first, last := versions[0], versions[len(versions)-1]
+	create := func(version docdb.VersionTime, prev, successor *docdb.VersionTime) {
+		_, err := store.CreateDocumentVersion(ctx, storeconn.CreateDocumentVersionInput{
+			DocID: docID, CompanyID: companyID, UserID: userID, Reason: "test",
+			NewVersion: version, PreviousVersion: prev, RelinkSuccessor: successor,
+			Files: map[string]docdb.FileInfo{"a.pdf": {Name: "a.pdf", Size: 1, Hash: docdb.ContentHash([]byte(version.String()))}},
+		})
+		require.NoError(t, err)
+	}
+	create(first, nil, nil)
+	create(last, &first, nil)
+	for i, version := range versions[1 : len(versions)-1] {
+		create(version, &versions[i], &last)
+	}
+	return docID
+}
+
+// commitTestVersions is createTestVersions for tests that need several
+// connections to see the document, which it deletes when the test ends. Such a
+// test must not be parallel, because others expect to see only their own rows.
+func commitTestVersions(t *testing.T, conn sqldb.Connection, versions ...docdb.VersionTime) (docID uu.ID) {
+	t.Helper()
+	docID = createTestVersions(t, db.ContextWithConn(t.Context(), conn), versions...)
+	t.Cleanup(func() {
+		err := store.DeleteDocument(db.ContextWithConn(context.Background(), conn), docID)
+		if !errors.Is(err, os.ErrNotExist) {
+			require.NoError(t, err)
+		}
+	})
+	return docID
+}
+
+// lockTestVersion locks the row of a version in a transaction of its own until
+// the returned function is called.
+func lockTestVersion(t *testing.T, conn sqldb.Connection, docID uu.ID, version docdb.VersionTime) (unlock func()) {
+	t.Helper()
+	tx, err := conn.Begin(t.Context(), sqldb.NextTransactionID(), nil)
+	require.NoError(t, err)
+	unlock = sync.OnceFunc(func() { tx.Rollback() }) //#nosec G104 -- releases the lock, nothing to undo
+	t.Cleanup(unlock)
+	require.NoError(t, db.Exec(db.ContextWithConn(t.Context(), tx),
+		/* sql */ `
+			select from docdb.document_version
+			where document_id = $1 and version = $2
+			for update
+		`,
+		docID,   // $1
+		version, // $2
+	))
+	return unlock
+}
+
+// waitForBlockedConns waits until count connections wait for a lock.
+func waitForBlockedConns(t *testing.T, conn sqldb.Connection, count int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		blocked, err := db.QueryRowAs[int](db.ContextWithConn(t.Context(), conn),
+			/* sql */ `
+				select count(*)::int from pg_stat_activity
+				where datname = current_database() and wait_event_type = 'Lock'
+			`,
+		)
+		return err == nil && blocked == count
+	}, 10*time.Second, 10*time.Millisecond, "expected %d connections waiting for a lock", count)
+}
+
+// TestWritersLockVersionsInOrder verifies that the methods writing more than
+// one version of a document lock them all from the oldest to the newest. Two of
+// them running at the same time would deadlock if they did it in different orders.
+func TestWritersLockVersionsInOrder(t *testing.T) {
+	v0 := docdb.MustVersionTimeFromString("2024-01-01_00-00-01.000")
+	v1 := docdb.VersionTimeFrom(v0.Time.Add(time.Second))
+	v2 := docdb.VersionTimeFrom(v0.Time.Add(2 * time.Second))
+
+	for _, tt := range []struct {
+		name  string
+		write func(ctx context.Context, docID uu.ID) error
+	}{
+		{"DeleteDocument", store.DeleteDocument},
+		{"DeleteDocumentVersion", func(ctx context.Context, docID uu.ID) error {
+			_, _, err := store.DeleteDocumentVersion(ctx, docID, v1)
+			return err
+		}},
+		{"SetDocumentCompanyID", func(ctx context.Context, docID uu.ID) error {
+			return store.SetDocumentCompanyID(ctx, docID, uu.IDv7())
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// given
+			conn := pgfixtures.FixtureGlobalConn(t)
+			ctx := db.ContextWithConn(t.Context(), conn)
+			docID := commitTestVersions(t, conn, v0, v1, v2)
+			unlock := lockTestVersion(t, conn, docID, v1)
+
+			// when
+			done := make(chan error, 1)
+			go func() { done <- tt.write(ctx, docID) }()
+			waitForBlockedConns(t, conn, 1)
+
+			// then
+			unlocked, err := db.QueryRowsAsSlice[docdb.VersionTime](ctx,
+				/* sql */ `
+					select version from docdb.document_version
+					where document_id = $1
+					order by version
+					for update skip locked
+				`,
+				docID, // $1
+			)
+			require.NoError(t, err)
+			require.Equal(t, []docdb.VersionTime{v2}, unlocked)
+			unlock()
+			require.NoError(t, <-done)
+		})
+	}
+}
+
+// TestDeleteAdjacentDocumentVersionsConcurrently verifies that deleting a
+// version waits for the unfinished delete of the version after it. Otherwise the
+// remaining successor would name the version deleted here, and content that both
+// versions share would be reported as deletable by neither call.
+func TestDeleteAdjacentDocumentVersionsConcurrently(t *testing.T) {
+	// given
+	conn := pgfixtures.FixtureGlobalConn(t)
+	ctx := db.ContextWithConn(t.Context(), conn)
+	v0 := docdb.MustVersionTimeFromString("2024-01-01_00-00-01.000")
+	v1 := docdb.VersionTimeFrom(v0.Time.Add(time.Second))
+	v2 := docdb.VersionTimeFrom(v0.Time.Add(2 * time.Second))
+	v3 := docdb.VersionTimeFrom(v0.Time.Add(3 * time.Second))
+	docID := commitTestVersions(t, conn, v0, v1, v2, v3)
+	shared := docdb.ContentHash([]byte("shared"))
+	require.NoError(t, db.Exec(ctx,
+		/* sql */ `
+			update docdb.document_version_file set hash = $1
+			where document_version_id in (
+				select id from docdb.document_version
+				where document_id = $2 and version in ($3, $4)
+			)
+		`,
+		shared, // $1
+		docID,  // $2
+		v1,     // $3
+		v2,     // $4
+	))
+	unlock := lockTestVersion(t, conn, docID, v3)
+
+	// when
+	type result struct {
+		hashes []string
+		err    error
+	}
+	results := make(chan result, 2)
+	for i, version := range []docdb.VersionTime{v2, v1} {
+		go func() {
+			_, hashes, err := store.DeleteDocumentVersion(ctx, docID, version)
+			results <- result{hashes, err}
+		}()
+		waitForBlockedConns(t, conn, i+1)
+	}
+	unlock()
+
+	// then
+	var hashes []string
+	for range 2 {
+		res := <-results
+		require.NoError(t, res.err)
+		hashes = append(hashes, res.hashes...)
+	}
+	require.Equal(t, []string{shared}, hashes)
+	info, err := store.DocumentVersionInfo(ctx, docID, v3)
+	require.NoError(t, err)
+	require.Equal(t, v0, *info.PrevVersion)
+}
+
+// TestDeleteDocumentVersionIsAtomic verifies that a version stays stored if its
+// successor cannot be relinked. Otherwise the successor would name a version
+// that is gone, and a merge-restore inserting it again would take that link for
+// one its rollback has to keep.
+func TestDeleteDocumentVersionIsAtomic(t *testing.T) {
+	// given
+	ctx := pgfixtures.FixtureCtxWithTestTx(t)
+	v0 := docdb.MustVersionTimeFromString("2024-01-01_00-00-01.000")
+	v1 := docdb.VersionTimeFrom(v0.Time.Add(time.Second))
+	v2 := docdb.VersionTimeFrom(v0.Time.Add(2 * time.Second))
+	docID := createTestVersions(t, ctx, v0, v1, v2)
+	// Rolled back with the test transaction.
+	require.NoError(t, db.Exec(ctx,
+		/* sql */ `
+			create function pg_temp.refuse_relink() returns trigger language plpgsql
+			as $$ begin raise exception 'relink refused'; end $$
+		`,
+	))
+	require.NoError(t, db.Exec(ctx,
+		/* sql */ `
+			create trigger refuse_relink before update of prev_version on docdb.document_version
+			for each row execute function pg_temp.refuse_relink()
+		`,
+	))
+
+	// when
+	_, _, err := store.DeleteDocumentVersion(ctx, docID, v1)
+
+	// then
+	require.ErrorContains(t, err, "relink refused")
+	versions, err := store.DocumentVersions(ctx, docID)
+	require.NoError(t, err)
+	require.Equal(t, []docdb.VersionTime{v0, v1, v2}, versions)
 }
