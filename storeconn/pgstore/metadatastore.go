@@ -888,58 +888,91 @@ func (store *postgresMetadataStore) DeleteDocumentVersion(
 		LeftVersions       []string           `db:"left_versions"`
 		HashesToDelete     []string           `db:"hashes_to_delete"`
 	}
-	res, err := db.QueryRowAs[Res](ctx,
-		/* sql */ `
-			with
-			left_versions as (
-				select version from docdb.document_version
-				where document_id = $1 and version != $2
-				order by version
-			),
-			hashes_to_delete as (
-				-- Hashes referenced only by the version being deleted.
-				-- Files in docdb.document_version_file represent the full
-				-- per-version file set (carry-forward + adds + mods), so
-				-- naïvely returning every file of the deleted version would
-				-- also wipe blobs still referenced by sibling versions and
-				-- corrupt them on the documentStore side.
-				select dvf.hash
-				from docdb.document_version_file dvf
-				join docdb.document_version dv
-					on dvf.document_version_id = dv.id
-					and dv.document_id = $1
-					and dv.version = $2
-				where not exists (
-					select 1
-					from docdb.document_version_file other_dvf
-					join docdb.document_version other_dv
-						on other_dvf.document_version_id = other_dv.id
-						and other_dv.document_id = $1
-						and other_dv.version != $2
-					where other_dvf.hash = dvf.hash
-				)
-				order by dvf.hash
-			),
-			`+targetVersionCTE+ /*sql*/ `
-			-- Aggregate each CTE independently so an empty left_versions
-			-- or hashes_to_delete does not zero-out the deleted_ids count
-			-- via Cartesian-product collapse. Cast version::text so the
-			-- result column matches the []string scan target.
-			select
-				coalesce((select array_agg(distinct version::text) from left_versions), '{}'::text[]) as left_versions,
-				coalesce((select array_agg(distinct hash) from hashes_to_delete), '{}'::text[]) as hashes_to_delete,
-				(select count(*)::int from deleted_row) as deleted_ids,
-				(select prev_version from deleted_row limit 1) as deleted_prev_version
-		`,
-		docID,   // $1
-		version, // $2
-	)
+	// One transaction, so that no other writer sees the version deleted while its
+	// successor still names it. A merge-restore inserting the version then would
+	// take that link for one its rollback has to keep (see rollbackctx).
+	res, err := db.TransactionSavepointResult(ctx, func(ctx context.Context) (Res, error) {
+		res, err := db.QueryRowAs[Res](ctx,
+			/* sql */ `
+				with
+				left_versions as (
+					select version from docdb.document_version
+					where document_id = $1 and version != $2
+					order by version
+				),
+				hashes_to_delete as (
+					-- Hashes referenced only by the version being deleted.
+					-- Files in docdb.document_version_file represent the full
+					-- per-version file set (carry-forward + adds + mods), so
+					-- naïvely returning every file of the deleted version would
+					-- also wipe blobs still referenced by sibling versions and
+					-- corrupt them on the documentStore side.
+					select dvf.hash
+					from docdb.document_version_file dvf
+					join docdb.document_version dv
+						on dvf.document_version_id = dv.id
+						and dv.document_id = $1
+						and dv.version = $2
+					where not exists (
+						select 1
+						from docdb.document_version_file other_dvf
+						join docdb.document_version other_dv
+							on other_dvf.document_version_id = other_dv.id
+							and other_dv.document_id = $1
+							and other_dv.version != $2
+						where other_dvf.hash = dvf.hash
+					)
+					order by dvf.hash
+				),
+				`+targetVersionCTE+ /*sql*/ `
+				-- Aggregate each CTE independently so an empty left_versions
+				-- or hashes_to_delete does not zero-out the deleted_ids count
+				-- via Cartesian-product collapse. Cast version::text so the
+				-- result column matches the []string scan target.
+				select
+					coalesce((select array_agg(distinct version::text) from left_versions), '{}'::text[]) as left_versions,
+					coalesce((select array_agg(distinct hash) from hashes_to_delete), '{}'::text[]) as hashes_to_delete,
+					(select count(*)::int from deleted_row) as deleted_ids,
+					(select prev_version from deleted_row limit 1) as deleted_prev_version
+			`,
+			docID,   // $1
+			version, // $2
+		)
+		if err != nil {
+			return Res{}, err
+		}
+
+		if res.DeletedIDs == 0 {
+			return Res{}, docdb.NewErrDocumentNotFound(docID)
+		}
+
+		if !metadataStoreVersionsExist(ctx) && res.DeletedPrevVersion != nil {
+			// Relink successors only when a non-genesis version was deleted. Skipping
+			// relink for a genesis delete leaves successors pointing at the removed
+			// version so merge-restore (RestoreDocument with recreate=false) can
+			// re-insert the earliest version without hitting the one-genesis-per-document
+			// unique index. The rollback of such a merge-restore must not relink them
+			// either (see rollbackctx).
+			err = db.Exec(ctx,
+				/* sql */ `
+					update docdb.document_version
+					set prev_version = $3
+					where document_id = $1 and prev_version = $2
+						and version != all(coalesce($4::timestamp(3)[], '{}'))
+				`,
+				docID,                                    // $1
+				version,                                  // $2
+				res.DeletedPrevVersion,                   // $3
+				rollbackctx.KeptSuccessors(ctx, version), // $4
+			)
+			if err != nil {
+				return Res{}, err
+			}
+		}
+		return res, nil
+	})
 	if err != nil {
 		return nil, nil, err
-	}
-
-	if res.DeletedIDs == 0 {
-		return nil, nil, docdb.NewErrDocumentNotFound(docID)
 	}
 
 	for _, versionStr := range res.LeftVersions {
@@ -951,30 +984,6 @@ func (store *postgresMetadataStore) DeleteDocumentVersion(
 	}
 
 	hashesToDelete = append(hashesToDelete, res.HashesToDelete...)
-
-	if !metadataStoreVersionsExist(ctx) && res.DeletedPrevVersion != nil {
-		// Relink successors only when a non-genesis version was deleted. Skipping
-		// relink for a genesis delete leaves successors pointing at the removed
-		// version so merge-restore (RestoreDocument with recreate=false) can
-		// re-insert the earliest version without hitting the one-genesis-per-document
-		// unique index. The rollback of such a merge-restore must not relink them
-		// either (see rollbackctx).
-		err = db.Exec(ctx,
-			/* sql */ `
-				update docdb.document_version
-				set prev_version = $3
-				where document_id = $1 and prev_version = $2
-					and version != all(coalesce($4::timestamp(3)[], '{}'))
-			`,
-			docID,                                    // $1
-			version,                                  // $2
-			res.DeletedPrevVersion,                   // $3
-			rollbackctx.KeptSuccessors(ctx, version), // $4
-		)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
 
 	return leftVersions, hashesToDelete, nil
 }

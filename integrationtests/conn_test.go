@@ -775,6 +775,18 @@ type failingWriteStore struct {
 	beforeFailing func()
 }
 
+var errFailingWrite = errors.New("file write failed")
+
+func (s *failingWriteStore) CreateDocumentVersion(ctx context.Context, docID uu.ID, version docdb.VersionTime, files []fs.FileReader) ([]*docdb.FileInfo, error) {
+	if version.Equal(s.failVersion) {
+		if s.beforeFailing != nil {
+			s.beforeFailing()
+		}
+		return nil, errFailingWrite
+	}
+	return s.DocumentStore.CreateDocumentVersion(ctx, docID, version, files)
+}
+
 // interceptingMetadataStore calls afterListing once after a merge has listed the
 // stored versions, and beforeInsert once before it inserts one.
 type interceptingMetadataStore struct {
@@ -797,18 +809,6 @@ func (s *interceptingMetadataStore) CreateDocumentVersion(ctx context.Context, i
 		s.beforeInsert = nil
 	}
 	return s.MetadataStore.CreateDocumentVersion(ctx, in)
-}
-
-var errFailingWrite = errors.New("file write failed")
-
-func (s *failingWriteStore) CreateDocumentVersion(ctx context.Context, docID uu.ID, version docdb.VersionTime, files []fs.FileReader) ([]*docdb.FileInfo, error) {
-	if version.Equal(s.failVersion) {
-		if s.beforeFailing != nil {
-			s.beforeFailing()
-		}
-		return nil, errFailingWrite
-	}
-	return s.DocumentStore.CreateDocumentVersion(ctx, docID, version, files)
 }
 
 // TestRestoreDocument_RollbackRestoresPredecessors covers merges into storeconn

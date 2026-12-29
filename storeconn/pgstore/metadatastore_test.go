@@ -13,6 +13,7 @@ import (
 	"unger.software/go-fs"
 
 	"github.com/domonda/go-errs"
+	"github.com/domonda/go-sqldb"
 	"github.com/domonda/go-sqldb/db"
 	"github.com/domonda/go-types/uu"
 
@@ -1949,4 +1950,56 @@ func TestCreateDocumentVersionRelinksOnlyTheNamedSuccessor(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []docdb.VersionTime{genesis, successor, orphan}, versions)
 	})
+}
+
+// TestDeleteDocumentVersionIsAtomic verifies that no other writer can see a
+// deleted version whose successor still names it. A merge-restore inserting that
+// version would take the link for one its rollback has to keep. The rows are
+// committed because a test transaction would hide the state in between, so the
+// test is not parallel to others that list the whole table.
+func TestDeleteDocumentVersionIsAtomic(t *testing.T) {
+	conn := pgfixtures.FixtureGlobalConn(t)
+	ctx := db.ContextWithConn(t.Context(), conn)
+	docID, companyID, userID := uu.IDv7(), uu.IDv7(), uu.IDv7()
+	t.Cleanup(func() {
+		require.NoError(t, store.DeleteDocument(db.ContextWithConn(context.Background(), conn), docID))
+	})
+
+	v0 := docdb.MustVersionTimeFromString("2024-01-01_00-00-01.000")
+	v1 := docdb.VersionTimeFrom(v0.Time.Add(time.Second))
+	v2 := docdb.VersionTimeFrom(v0.Time.Add(2 * time.Second))
+	for _, v := range []struct {
+		version docdb.VersionTime
+		prev    *docdb.VersionTime
+	}{{v0, nil}, {v1, &v0}, {v2, &v1}} {
+		_, err := store.CreateDocumentVersion(ctx, storeconn.CreateDocumentVersionInput{
+			DocID: docID, CompanyID: companyID, UserID: userID, Reason: "test", NewVersion: v.version,
+			PreviousVersion: v.prev,
+			Files:           map[string]docdb.FileInfo{"a.pdf": {Name: "a.pdf", Size: 1, Hash: docdb.ContentHash([]byte("a"))}},
+		})
+		require.NoError(t, err)
+	}
+
+	// Another writer holds a lock on v2, so relinking it to v0 cannot finish.
+	tx, err := conn.Begin(t.Context(), sqldb.NextTransactionID(), nil)
+	require.NoError(t, err)
+	defer tx.Rollback() //#nosec G104 -- releases the lock, nothing to undo
+	require.NoError(t, db.Exec(db.ContextWithConn(t.Context(), tx),
+		/* sql */ `
+			select from docdb.document_version
+			where document_id = $1 and version = $2
+			for update
+		`,
+		docID, // $1
+		v2,    // $2
+	))
+
+	deleteCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	_, _, err = store.DeleteDocumentVersion(deleteCtx, docID, v1)
+	require.Error(t, err)
+
+	versions, err := store.DocumentVersions(ctx, docID)
+	require.NoError(t, err)
+	require.Equal(t, []docdb.VersionTime{v0, v1, v2}, versions)
 }
