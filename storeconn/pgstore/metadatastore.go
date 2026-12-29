@@ -570,16 +570,22 @@ func (store *postgresMetadataStore) DocumentCompanyID(ctx context.Context, docID
 // stay visible in the document's history has to be committed as a new version
 // with docdb.CreateVersionResult.NewCompanyID instead.
 func (store *postgresMetadataStore) SetDocumentCompanyID(ctx context.Context, docID, companyID uu.ID) error {
-	ids, err := db.QueryRowsAsSlice[uu.ID](ctx,
-		/* sql */ `
-			update docdb.document_version
-			set company_id = $1
-			where document_id = $2
-			returning docdb.document_version.id
-		`,
-		companyID, // $1
-		docID,     // $2
-	)
+	ids, err := db.TransactionSavepointResult(ctx, func(ctx context.Context) ([]uu.ID, error) {
+		err := lockDocumentVersions(ctx, docID)
+		if err != nil {
+			return nil, err
+		}
+		return db.QueryRowsAsSlice[uu.ID](ctx,
+			/* sql */ `
+				update docdb.document_version
+				set company_id = $1
+				where document_id = $2
+				returning docdb.document_version.id
+			`,
+			companyID, // $1
+			docID,     // $2
+		)
+	})
 	if err != nil {
 		return err
 	}
@@ -589,6 +595,23 @@ func (store *postgresMetadataStore) SetDocumentCompanyID(ctx context.Context, do
 	}
 
 	return nil
+}
+
+// lockDocumentVersions locks all stored versions of the document until the
+// surrounding transaction ends. Every method that writes more than one existing
+// version calls it first, so that they all lock in the same order and wait for
+// each other instead of deadlocking. The statements after it see what the
+// writers it waited for have committed.
+func lockDocumentVersions(ctx context.Context, docID uu.ID) error {
+	return db.Exec(ctx,
+		/* sql */ `
+			select from docdb.document_version
+			where document_id = $1
+			order by version
+			for update
+		`,
+		docID, // $1
+	)
 }
 
 func (store *postgresMetadataStore) DocumentVersions(ctx context.Context, docID uu.ID) ([]docdb.VersionTime, error) {
@@ -832,17 +855,23 @@ func (store *postgresMetadataStore) DeleteDocument(ctx context.Context, docID uu
 	// orphaned the content it exists to remove — and RestoreDocument with
 	// recreate=true failed instead of rebuilding such a document.
 	// DeleteDocumentVersion aggregates its count the same way.
-	deleted, err := db.QueryRowAs[int](ctx,
-		/* sql */ `
-			with deleted as (
-				delete from docdb.document_version
-				where document_id = $1
-				returning 1
-			)
-			select count(*)::int from deleted
-		`,
-		docID, // $1
-	)
+	deleted, err := db.TransactionSavepointResult(ctx, func(ctx context.Context) (int, error) {
+		err := lockDocumentVersions(ctx, docID)
+		if err != nil {
+			return 0, err
+		}
+		return db.QueryRowAs[int](ctx,
+			/* sql */ `
+				with deleted as (
+					delete from docdb.document_version
+					where document_id = $1
+					returning 1
+				)
+				select count(*)::int from deleted
+			`,
+			docID, // $1
+		)
+	})
 	if err != nil {
 		return err
 	}
@@ -888,10 +917,17 @@ func (store *postgresMetadataStore) DeleteDocumentVersion(
 		LeftVersions       []string           `db:"left_versions"`
 		HashesToDelete     []string           `db:"hashes_to_delete"`
 	}
-	// One transaction, so that no other writer sees the version deleted while its
-	// successor still names it. A merge-restore inserting the version then would
+	// One transaction, so that no other writer sees the version deleted before its
+	// successor is relinked below. A merge-restore inserting the version then would
 	// take that link for one its rollback has to keep (see rollbackctx).
 	res, err := db.TransactionSavepointResult(ctx, func(ctx context.Context) (Res, error) {
+		if !metadataStoreVersionsExist(ctx) {
+			err := lockDocumentVersions(ctx, docID)
+			if err != nil {
+				return Res{}, err
+			}
+		}
+
 		res, err := db.QueryRowAs[Res](ctx,
 			/* sql */ `
 				with
