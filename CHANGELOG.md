@@ -5,6 +5,13 @@ All notable changes to `github.com/domonda/go-docdb` are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.2.2] - 2026-12-29
+
+### Fixed
+- **With `pgstore`, rolling back a refused or failed merge now preserves the link to a deleted first version.** If the merge restores that version and then fails, its successor keeps pointing to it. This applies to `RestoreDocument`, `SyncDocument` and `SyncAllCompanyDocuments` with `recreate=false`. Upgrading does not repair links changed by earlier releases.
+- **In `pgstore`, `DeleteDocumentVersion` now deletes a version and relinks its successor in one transaction.** If relinking fails or is interrupted, the version stays in place.
+- **In `pgstore`, concurrent calls of `DeleteDocument`, `DeleteDocumentVersion` and `SetDocumentCompanyID` for the same document now wait for each other.** Deleting two adjacent versions at the same time no longer leaves the next version pointing to a deleted one, or a file they shared behind.
+
 ## [v1.2.1] - 2026-12-28
 
 ### Fixed
@@ -386,6 +393,7 @@ Initial release.
 - `ProxyConn` and `DeprecatedConn` (holding deprecated check-out/in methods).
 - `VersionInfo` with `CompanyID`, `LatestDocumentVersionInfo`, and `VersionTime.SetNull`.
 
+[v1.2.2]: https://github.com/domonda/go-docdb/releases/tag/v1.2.2
 [v1.2.1]: https://github.com/domonda/go-docdb/releases/tag/v1.2.1
 [v1.1.7]: https://github.com/domonda/go-docdb/releases/tag/v1.1.7
 [v1.1.6]: https://github.com/domonda/go-docdb/releases/tag/v1.1.6
