@@ -1956,7 +1956,7 @@ func TestCreateDocumentVersionRelinksOnlyTheNamedSuccessor(t *testing.T) {
 
 // createTestVersions creates a document with the passed versions, each following
 // the one before it. The rows are stored so that a statement without an order
-// reaches the last version before the ones in the middle.
+// reaches the last version before the one inserted last.
 func createTestVersions(t *testing.T, ctx context.Context, versions ...docdb.VersionTime) (docID uu.ID) {
 	t.Helper()
 	docID = uu.IDv7()

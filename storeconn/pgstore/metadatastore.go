@@ -600,8 +600,12 @@ func (store *postgresMetadataStore) SetDocumentCompanyID(ctx context.Context, do
 // lockDocumentVersions locks all stored versions of the document until the
 // surrounding transaction ends. Every method that writes more than one existing
 // version calls it first, so that they all lock in the same order and wait for
-// each other instead of deadlocking. The statements after it see what the
-// writers it waited for have committed.
+// each other. The statements after it see what the writers it waited for have
+// committed.
+//
+// They can still deadlock over a version that is not locked in this order: one
+// inserted after the lock was taken, or one that the caller's own transaction
+// has relinked before.
 func lockDocumentVersions(ctx context.Context, docID uu.ID) error {
 	return db.Exec(ctx,
 		/* sql */ `

@@ -463,11 +463,22 @@ millisecond timestamps. If another writer replaces a successor with a different
 version at the same timestamp, rollback can preserve the old link on the
 replacement.
 
-`DeleteDocumentVersion` holds the deleted row's lock until it relinks the
-successor. If `DeleteDocument` or `SetDocumentCompanyID` runs on the same
-document at the same time, Postgres can detect a deadlock and roll back one
-of the calls. If that call was part of a restore's rollback, the version the
-restore inserted stays stored.
+The rollback deletes by timestamp too. If another writer replaces a version
+that the restore inserted with a different one at the same timestamp, the
+rollback can delete the replacement.
+
+`DeleteDocument`, `DeleteDocumentVersion` and `SetDocumentCompanyID` lock all
+stored versions of the document in version order first, so these calls wait for
+each other. Two cases can still deadlock, and Postgres then rolls back one of the
+calls:
+
+- `RestoreDocument` runs in a transaction of the caller and fails while another
+  writer changes the same document.
+- A deleted first version is restored while two other writers change the document.
+
+If the call that Postgres rolls back was part of a restore's rollback, the
+version the restore inserted stays stored, possibly without its files. Roll back
+your own transaction if `RestoreDocument` returns an error in it.
 
 ## Read-only wrapping
 
